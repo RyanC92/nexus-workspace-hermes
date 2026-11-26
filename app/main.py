@@ -5,14 +5,18 @@ through the permission decorator; the browser never supplies its own role or
 device ownership.
 """
 import hashlib
+import hmac
 import json
 import os
 import re
 import secrets
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+from urllib.parse import quote, urlencode
 
 import pyotp
 from argon2 import PasswordHasher
@@ -131,6 +135,9 @@ DEVICE_PROTOCOLS = ('ssh', 'rdp', 'vnc', 'rustdesk')
 MAX_TAGS_PER_DEVICE = 20
 MAX_TAG_LENGTH = 64
 MAX_NOTES_LENGTH = 2000
+GUAC_HTTP_TIMEOUT = 8
+GUAC_DEFAULT_DATA_SOURCE = 'default'
+GUAC_CONNECTION_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 
 
 def _utcnow():
@@ -196,6 +203,9 @@ class Device(db.Model):
     folder_id = db.Column(db.Integer, db.ForeignKey('device_folder.id'), nullable=True, index=True)
     notes = db.Column(db.Text, nullable=True)
     last_seen = db.Column(db.DateTime(timezone=True), nullable=True)
+    # Server-managed Guacamole connection identifier. The browser never owns
+    # this mapping (legacy localStorage mappings are not trusted).
+    guac_connection_id = db.Column(db.String(128), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
     updated_at = db.Column(db.DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -203,6 +213,29 @@ class Device(db.Model):
                            lazy='selectin', order_by='DeviceTag.tag')
     favorites = db.relationship('DeviceFavorite', cascade='all, delete-orphan', backref='device',
                                 lazy='selectin')
+
+
+class RemoteSession(db.Model):
+    """Authorized remote-access session (server-side source of truth).
+
+    guac_token_ref holds a SHA-256 reference to the opaque launch token; the
+    token itself and the Guacamole admin credentials are never stored in the
+    browser or echoed in an API response.
+    """
+    __tablename__ = 'remote_session'
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    device_id = db.Column(db.Integer, db.ForeignKey('device.id'), nullable=False, index=True)
+    protocol = db.Column(db.String(20), nullable=False, default='rdp')
+    status = db.Column(db.String(20), nullable=False, default='active', index=True)
+    started_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+    ended_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    expires_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    guac_token_ref = db.Column(db.String(128), nullable=True)
+
+
+# Backwards-friendly name for code that refers to the session model directly.
+Session = RemoteSession
 
 
 class DeviceShare(db.Model):
@@ -477,6 +510,7 @@ def _device_json(device, favorite_ids=None):
         'notes': device.notes,
         'tags': [tag.tag for tag in device.tags],
         'last_seen': _as_utc(device.last_seen).isoformat() if device.last_seen else None,
+        'guac_connection_id': device.guac_connection_id,
     }
     if favorite_ids is not None:
         payload['favorite'] = device.id in favorite_ids
@@ -567,6 +601,137 @@ def _json_body():
 
 def _api_error(message, status=400):
     return jsonify({'error': message}), status
+
+
+# --- Guacamole gateway (server-side authorization) --------------------------------
+
+def guac_config():
+    """Read gateway settings at call time so tests and restarts see changes."""
+    return {
+        'api_url': (os.environ.get('GUAC_API_URL') or '').strip().rstrip('/'),
+        'admin_user': (os.environ.get('GUAC_ADMIN_USER') or '').strip(),
+        'admin_pass': os.environ.get('GUAC_ADMIN_PASS') or '',
+        'ttl': _bounded_int_env('GUAC_TOKEN_TTL', 60, 15),
+    }
+
+
+def guac_configured():
+    config = guac_config()
+    return bool(config['api_url'] and config['admin_user'] and config['admin_pass'])
+
+
+class GuacError(Exception):
+    """Gateway failure with a stable, non-secret code for JSON responses."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _guac_request_json(config, path, *, method='GET', payload=None, form=None):
+    data = None
+    headers = {'Accept': 'application/json'}
+    if form is not None:
+        # Guacamole's /api/tokens endpoint reads form parameters, not JSON.
+        data = urlencode(form).encode('utf-8')
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+    elif payload is not None:
+        data = json.dumps(payload).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    request_obj = urllib.request.Request(config['api_url'] + path, data=data,
+                                         method=method, headers=headers)
+    try:
+        # The base URL is operator-configured GUAC_API_URL, never user input.
+        with urllib.request.urlopen(request_obj, timeout=GUAC_HTTP_TIMEOUT) as response:  # nosec B310
+            raw = response.read(1024 * 1024)
+    except urllib.error.HTTPError as error:
+        # Never surface the response body: it may contain gateway internals.
+        raise GuacError('guac_http_' + str(error.code)) from None
+    except (urllib.error.URLError, OSError, ValueError):
+        raise GuacError('guac_unreachable') from None
+    try:
+        parsed = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        raise GuacError('guac_invalid_response') from None
+    if not isinstance(parsed, dict):
+        raise GuacError('guac_invalid_response')
+    return parsed
+
+
+def _guac_authenticate(config):
+    try:
+        payload = _guac_request_json(
+            config, '/api/tokens', method='POST',
+            form={'username': config['admin_user'], 'password': config['admin_pass']},
+        )
+    except GuacError:
+        raise GuacError('guac_auth_failed') from None
+    token = payload.get('authToken')
+    if not isinstance(token, str) or not token:
+        raise GuacError('guac_auth_failed')
+    # Guacamole reports the active data source (for example "postgresql").
+    data_source = payload.get('dataSource')
+    if not isinstance(data_source, str) or not data_source:
+        data_source = GUAC_DEFAULT_DATA_SOURCE
+    return token, data_source
+
+
+def _guac_fetch_connection(config, auth_token, data_source, connection_id):
+    if not connection_id:
+        return None
+    path = f'/api/session/data/{quote(data_source, safe="")}/connections/{quote(connection_id, safe="")}'
+    path += '?token=' + quote(auth_token, safe='')
+    try:
+        return _guac_request_json(config, path)
+    except GuacError:
+        raise GuacError('guac_connection_unavailable') from None
+
+
+def _guac_client_url(config, auth_token, connection_id):
+    query = 'token=' + quote(auth_token, safe='')
+    if connection_id:
+        query += '&id=' + quote(connection_id, safe='')
+    return config['api_url'] + '/#/?' + query
+
+
+def _guac_ref(value):
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+def _parse_guac_connection_id(raw):
+    if raw is None or raw == '':
+        return None, None
+    if not isinstance(raw, str):
+        return None, 'guac_connection_id must be a string'
+    value = raw.strip()
+    if not value:
+        return None, None
+    if not GUAC_CONNECTION_ID_RE.match(value):
+        return None, 'guac_connection_id is invalid'
+    return value, None
+
+
+def _session_json(remote):
+    return {
+        'id': remote.id,
+        'user_id': remote.user_id,
+        'device_id': remote.device_id,
+        'protocol': remote.protocol,
+        'status': remote.status,
+        'started_at': _as_utc(remote.started_at).isoformat() if remote.started_at else None,
+        'ended_at': _as_utc(remote.ended_at).isoformat() if remote.ended_at else None,
+        'expires_at': _as_utc(remote.expires_at).isoformat() if remote.expires_at else None,
+    }
+
+
+def _guac_unconfigured_response():
+    return jsonify({
+        'error': 'guac_unconfigured',
+        'detail': ('RDP gateway is not configured. Set GUAC_API_URL, '
+                   'GUAC_ADMIN_USER and GUAC_ADMIN_PASS on the NEXUS server.'),
+        'instructions': ('Deploy the Guacamole stack independently, set the '
+                         'GUAC_* variables, and assign guac_connection_id to the RDP device.'),
+    }), 503
 
 
 # --- request security headers -----------------------------------------------------
@@ -854,6 +1019,9 @@ def create_device():
     notes, error = _parse_notes(body.get('notes'))
     if error:
         return _api_error(error)
+    guac_connection_id, error = _parse_guac_connection_id(body.get('guac_connection_id'))
+    if error:
+        return _api_error(error)
     folder_id = body.get('folder_id')
     if folder_id is not None:
         try:
@@ -870,7 +1038,8 @@ def create_device():
             log('device_host_rejected', user.id, detail=reason)
             return _api_error('host is not permitted', 400)
     # Ownership is always derived from the authenticated session.
-    device = Device(name=name, protocol=protocol, host=host, owner_id=user.id, folder_id=folder_id, notes=notes)
+    device = Device(name=name, protocol=protocol, host=host, owner_id=user.id, folder_id=folder_id,
+                    notes=notes, guac_connection_id=guac_connection_id)
     _replace_tags(device, tags)
     db.session.add(device)
     db.session.commit()
@@ -912,6 +1081,11 @@ def update_device(device_id):
         notes, error = _parse_notes(body.get('notes'))
         if error:
             return _api_error(error)
+    guac_connection_id = None
+    if 'guac_connection_id' in body:
+        guac_connection_id, error = _parse_guac_connection_id(body.get('guac_connection_id'))
+        if error:
+            return _api_error(error)
     host = None
     if 'host' in body:
         host = (body.get('host') or '').strip() or None
@@ -931,6 +1105,8 @@ def update_device(device_id):
         device.notes = notes
     if 'host' in body:
         device.host = host
+    if 'guac_connection_id' in body:
+        device.guac_connection_id = guac_connection_id
     db.session.commit()
     log('device_updated', user.id)
     return jsonify(_device_json(device, _favorite_ids(user.id)))
@@ -1159,6 +1335,158 @@ def unshare_folder(folder_id, user_id):
     db.session.commit()
     log('folder_unshared', user.id)
     return jsonify({'status': 'ok', 'user_id': user_id})
+
+
+# --- native RDP sessions (Guacamole) ----------------------------------------------
+
+@app.post('/api/devices/<int:device_id>/rdp-launch')
+@require_permission('device:control')
+def rdp_launch(device_id):
+    """Authorize an RDP launch before any gateway session exists.
+
+    Ordering matters: NEXUS permissions, device access, protocol and host
+    validation all pass before the gateway is contacted. The Guacamole admin
+    credentials stay in this process and are never returned to the browser.
+    """
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_access_device(user, device, 'control'):
+        return _api_error('forbidden', 403)
+    if device.protocol != 'rdp':
+        return _api_error('rdp-launch requires an rdp device')
+    host = (device.host or '').strip()
+    if not host:
+        return _api_error('device has no host configured')
+    # Re-validate immediately before dialling: DNS may have changed since the
+    # device record was saved (DNS rebinding).
+    allowed, reason = validate_device_host(host)
+    if not allowed:
+        log('rdp_launch_rejected', user.id, detail=reason)
+        return _api_error('host is not permitted', 400)
+    if not guac_configured():
+        return _guac_unconfigured_response()
+    connection_id = device.guac_connection_id
+    if not connection_id:
+        return _api_error('device has no Guacamole connection configured', 409)
+
+    config = guac_config()
+    ttl = config['ttl']
+    launch_token = secrets.token_urlsafe(32)
+    now = _utcnow()
+    remote = RemoteSession(
+        user_id=user.id,
+        device_id=device.id,
+        protocol=device.protocol,
+        status='active',
+        started_at=now,
+        expires_at=now + timedelta(seconds=ttl),
+        guac_token_ref=_guac_ref(launch_token),
+    )
+    db.session.add(remote)
+    db.session.commit()
+    log('session_start', user.id, detail=f'session={remote.id} device={device.id} protocol=rdp')
+
+    try:
+        auth_token, data_source = _guac_authenticate(config)
+        _guac_fetch_connection(config, auth_token, data_source, connection_id)
+    except GuacError as error:
+        # The authorization existed only for this attempt; revoke it now.
+        remote.status = 'closed'
+        remote.ended_at = _utcnow()
+        remote.guac_token_ref = None
+        db.session.commit()
+        log('rdp_launch_failed', user.id, detail=f'session={remote.id} {error.code}')
+        return jsonify({
+            'error': 'guac_unavailable',
+            'detail': 'The RDP gateway could not validate the session.',
+        }), 502
+
+    return jsonify({
+        'launch_url': url_for('guac_launch', session_id=remote.id, t=launch_token),
+        'session_id': remote.id,
+        'expires_in': ttl,
+        'expires_at': _session_json(remote)['expires_at'],
+    })
+
+
+@app.delete('/api/sessions/<int:session_id>/close')
+@require_permission('workspace:use')
+def close_session(session_id):
+    user = current_user()
+    remote = db.session.get(RemoteSession, session_id)
+    if not remote:
+        return _api_error('session not found', 404)
+    if remote.user_id != user.id and user.role not in ('owner', 'admin'):
+        return _api_error('forbidden', 403)
+    if remote.status != 'closed':
+        remote.status = 'closed'
+        remote.ended_at = _utcnow()
+        remote.guac_token_ref = None
+        db.session.commit()
+        log('session_end', user.id, detail=f'session={remote.id}')
+    return jsonify(_session_json(remote))
+
+
+@app.get('/api/sessions')
+@require_permission('device:read')
+def list_sessions():
+    user = current_user()
+    query = RemoteSession.query
+    if user.role not in ('owner', 'admin'):
+        query = query.filter(RemoteSession.user_id == user.id)
+    rows = query.order_by(RemoteSession.id.desc()).limit(200).all()
+    return jsonify({'sessions': [_session_json(row) for row in rows]})
+
+
+@app.get('/guac/<int:session_id>')
+@require_auth
+def guac_launch(session_id):
+    """Authorized launch stub.
+
+    Full bidirectional WebSocket tunneling is P2. This endpoint is the real
+    authorization gate: a live NEXUS login, an active non-expired Session and
+    the opaque launch token are all required before a gateway token is minted.
+    """
+    user = current_user()
+    remote = db.session.get(RemoteSession, session_id)
+    if not remote:
+        abort(404)
+    if remote.user_id != user.id and user.role not in ('owner', 'admin'):
+        abort(404)
+    if remote.status != 'active':
+        return jsonify({'error': 'session_closed', 'detail': 'This remote session is already closed.'}), 410
+    if remote.expires_at and _as_utc(remote.expires_at) < _utcnow():
+        remote.status = 'closed'
+        remote.ended_at = _utcnow()
+        remote.guac_token_ref = None
+        db.session.commit()
+        log('session_expired', user.id, detail=f'session={remote.id}')
+        return jsonify({'error': 'session_expired',
+                        'detail': 'This remote session authorization has expired. Launch it again.'}), 410
+
+    supplied = request.args.get('t', '')
+    if not remote.guac_token_ref or not supplied or not hmac.compare_digest(remote.guac_token_ref, _guac_ref(supplied)):
+        return jsonify({'error': 'invalid_launch_token',
+                        'detail': 'The launch link is invalid or has already been replaced.'}), 403
+    if not guac_configured():
+        return _guac_unconfigured_response()
+
+    device = db.session.get(Device, remote.device_id)
+    if not device or device.protocol != 'rdp' or not device.guac_connection_id:
+        return jsonify({'error': 'guac_connection_unmapped',
+                        'detail': 'The device has no server-managed Guacamole connection id.'}), 409
+
+    config = guac_config()
+    try:
+        auth_token, data_source = _guac_authenticate(config)
+        _guac_fetch_connection(config, auth_token, data_source, device.guac_connection_id)
+    except GuacError as error:
+        log('rdp_proxy_failed', user.id, detail=f'session={remote.id} {error.code}')
+        return jsonify({'error': 'guac_unavailable',
+                        'detail': 'The RDP gateway could not authorize the session.'}), 502
+    return redirect(_guac_client_url(config, auth_token, device.guac_connection_id), code=302)
 
 
 # --- administration ---------------------------------------------------------------

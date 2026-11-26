@@ -105,8 +105,11 @@ stack and is only referenced where trust crosses the boundary.
 - CSP is strict (script-src 'self'; style-src 'self'; no unsafe-inline),
   removing inline script injection paths.
 - SameSite=Lax cookies and CSRF tokens protect state-changing form/JSON routes.
-- The demo opens Guacamole in a new tab with noopener,noreferrer; it does not
-  embed a remote frame.
+- RDP launch is gated by NEXUS RBAC and a short-lived, user-bound
+  `remote_session` before any Guacamole token is minted; the browser opens the
+  authorized launch URL with noopener,noreferrer and does not embed a frame.
+- Launch and proxy responses never contain Guacamole admin credentials, and
+  `guac_token_ref` stores only a SHA-256 reference.
 - Residual: the future terminal/desktop WebSocket must validate the Origin
   header against an allowlist, require the authenticated session, and reject
   cross-site handshakes at the gateway as well as in Flask.
@@ -134,8 +137,9 @@ stack and is only referenced where trust crosses the boundary.
 
 ## Out of scope for Day 1
 
-- Real protocol adapters, credential vault, WebSocket terminals, Guacamole
-  API integration, multi-tenancy, SIEM shipping and automated key rotation.
+- Real protocol adapters, credential vault, WebSocket terminals, full
+  Guacamole WebSocket tunneling (P2), multi-tenancy, SIEM shipping and
+  automated key rotation.
 - Production deployment approval: this branch is not pushed or deployed.
 
 ## Verification

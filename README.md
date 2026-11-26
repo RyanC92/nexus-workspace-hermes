@@ -1,6 +1,6 @@
 # Nexus Workspace
 
-**Status: development starter, NOT production ready.** This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API; terminal, SSH/VNC/RustDesk sessions, and the audit panel remain **simulated**. The dashboard shows sample fleet data only when the database is empty, and labels it **Demo**. RDP opens an independently configured Guacamole gateway; it is **not** embedded and not authorized through NEXUS RBAC.
+**Status: development starter, NOT production ready.** This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API; terminal, SSH/VNC/RustDesk sessions, and the audit panel remain **simulated**. The dashboard shows sample fleet data only when the database is empty, and labels it **Demo**. RDP launch is **authorized by NEXUS before** any Guacamole gateway session is created; the stream is not embedded yet (P2).
 
 ## Local start
 
@@ -33,7 +33,7 @@ Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and configure the prov
 All routes require an authenticated session with the matching RBAC permission and never trust browser-supplied ownership.
 
 - `GET /api/devices` lists visible devices. Optional filters: `q` (name/host/notes/tag substring), `protocol` (`ssh`, `rdp`, `vnc`, `rustdesk`), `tag` (exact, case-insensitive), `folder` (integer id), `favorite=1|0` (current user).
-- `POST /api/devices` and `PATCH|PUT /api/devices/<id>` accept `name`, `protocol`, `host`, `folder_id`, `tags` (array or comma-separated string) and `notes`. Every supplied host is checked by `validate_device_host`; rejected hosts are audited.
+- `POST /api/devices` and `PATCH|PUT /api/devices/<id>` accept `name`, `protocol`, `host`, `folder_id`, `tags` (array or comma-separated string), `notes` and `guac_connection_id` (server-managed RDP mapping). Every supplied host is checked by `validate_device_host`; rejected hosts are audited.
 - `POST|DELETE /api/devices/<id>/favorite` toggles the current user's favorite. `GET /api/devices/<id>` includes `tags`, `notes`, `last_seen` and `favorite`.
 - `GET|POST /api/devices/<id>/shares` and `DELETE /api/devices/<id>/shares/<user_id>` manage direct shares (`read`/`control`); only the owner, an admin or an owner-role account may manage them.
 - `GET|POST /api/folders/<id>/shares` and `DELETE /api/folders/<id>/shares/<user_id>` share a folder; contained devices inherit `read`/`control` access.
@@ -42,7 +42,11 @@ Auditors can read and search the full inventory but cannot write devices, favori
 
 ## Guacamole RDP
 
-The `guacamole/` directory contains the prior gateway setup notes and compose configuration. Deploy and initialize it independently, create RDP connections in Guacamole, then use the NEXUS Settings page to set the Guacamole URL and endpoint ID mappings. **NEXUS does not proxy the RDP stream or manage Guacamole credentials.** See `docs/AGENT_HANDOFF.md` for integration milestones.
+The `guacamole/` directory contains gateway setup notes and compose configuration. NEXUS now authorizes each RDP launch server-side (device control permission, host validation, a short-lived `remote_session`) before minting a Guacamole token. Configure `GUAC_API_URL`, `GUAC_ADMIN_USER`, `GUAC_ADMIN_PASS` and optional `GUAC_TOKEN_TTL` on the NEXUS server, and set each device's `guac_connection_id` through the API. The browser no longer stores gateway URLs or ID mappings. **Admin credentials never reach the browser; a full WebSocket tunnel is P2.** See `docs/GUACAMOLE_NATIVE.md`.
+
+- `POST /api/devices/<id>/rdp-launch` creates an active `remote_session` and returns `{launch_url, session_id, expires_in, expires_at}`; it fails with 403 (no control access), 400 (bad host/not RDP), 409 (no mapping), 502 (gateway rejected auth) or 503 (gateway unconfigured).
+- `GET /guac/<session_id>?t=...` is the authorization gate; it redirects to Guacamole only for a live NEXUS login, an active unexpired session, and a matching opaque launch token.
+- `GET /api/sessions` lists own sessions (owner/admin see all); `DELETE /api/sessions/<id>/close` ends one and audits `session_end`.
 
 ## Backups
 
@@ -65,7 +69,7 @@ procedure, disaster recovery and volume-snapshot notes are in `docs/BACKUP.md`.
 - In-memory rate-limit storage is per-process and unsuitable for multiple replicas; use Redis or an equivalent shared store.
 - Session revocation uses a per-user version counter (sign out everywhere, admin revoke, password/MFA resets). Account lockout and rate limiting with shared storage remain P0 follow-ups.
 - Authenticated OIDC users are matched only to pre-bound subjects under the single configured issuer. Validate provider MFA claims and account lifecycle requirements before enterprise use.
-- Legacy mockup uses localStorage for Guacamole URLs and ID mappings; these are not secrets, but production mappings must be server-managed and authorized.
+- RDP uses a server-side Guacamole REST launch gate and `remote_session` lifecycle. Legacy localStorage gateway mappings are ignored; full WebSocket tunneling, recording and credential brokering are P2.
 - CSP currently permits inline script/styles to preserve the original mockup; migrate to external assets and strict nonce/hash CSP.
 - Alembic baseline migration is present; keep every future schema change in `migrations/versions/`.
 - Security, integration, and deployment tests must pass before operational access.

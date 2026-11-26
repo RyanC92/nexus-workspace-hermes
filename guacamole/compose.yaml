@@ -1,6 +1,12 @@
 # Independent Guacamole stack. It shares no network, volume or credentials
-# with the NEXUS compose project; attach it to NEXUS only through the browser
-# URL configured in NEXUS Settings.
+# with the NEXUS compose project by default. For native NEXUS RDP launch,
+# attach this service and NEXUS to a shared external network instead of
+# publishing its port:
+#   docker network create nexus_guac
+#   docker network connect nexus_guac nexus
+#   # then, in this file, add the external network to the guacamole service
+#   # and set GUAC_API_URL=http://guacamole:8080/guacamole in NEXUS .env
+# See docs/GUACAMOLE_NATIVE.md.
 services:
   guacd:
     image: guacamole/guacd:1.6.0
