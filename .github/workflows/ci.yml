@@ -72,6 +72,16 @@ jobs:
 
       - uses: docker/setup-buildx-action@v4.4.1
 
+      - name: Resolve image version
+        id: version
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ -z "$version" ]; then
+            echo "VERSION file is empty" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Validate compose interpolation
         env:
           NEXUS_SECRET_KEY: 3f514e024fe27fe95b40946e3cda470ba5f916eb35d87140658b10237a474fdf
@@ -87,7 +97,13 @@ jobs:
         with:
           context: .
           load: true
-          tags: nexus-workspace:ci
+          tags: |
+            nexus-workspace:ci
+            nexus-workspace:${{ github.sha }}
+            nexus-workspace:${{ steps.version.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            GIT_SHA=${{ github.sha }}
 
       - name: Trivy image scan
         uses: aquasecurity/trivy-action@v0.36.0
@@ -98,6 +114,17 @@ jobs:
           ignore-unfixed: true
           severity: CRITICAL,HIGH
           vuln-type: os,library
+
+      # Informational SBOM evidence. It runs after the blocking Trivy scan and
+      # must never fail the pipeline: signing and attestation are not in place
+      # yet (see docs/PROVENANCE.md).
+      - name: SBOM (informational)
+        continue-on-error: true
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: nexus-workspace:ci
+          format: spdx-json
+          artifact-name: nexus-workspace.spdx.json
 
       - name: Run container
         run: |

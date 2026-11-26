@@ -75,7 +75,7 @@ PostgreSQL instance, or a disposable compose project.
 
        docker compose exec -T db psql -U nexus -d nexus_restore -c \
          "SELECT (SELECT count(*) FROM \"user\") AS users,
-                 (SELECT count(*) FROM audit_event) AS audit_rows;"
+                 (SELECT count(*) FROM audit) AS audit_rows;"
        docker compose exec -T db psql -U nexus -d nexus_restore -c \
          "SELECT version_num FROM alembic_version;"
 

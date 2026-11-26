@@ -176,7 +176,8 @@ it holds only disposable rate-limit counters.
 
 ## Rollback
 
-This branch is not deployed. To roll back locally:
+The release procedure, including image-tag rollback and the sign-off table, is
+in `docs/RELEASE.md`. For a local development rollback:
 
 1. `git switch main` and restore the previous `compose.yaml` and
    `guacamole/compose.yaml`.
