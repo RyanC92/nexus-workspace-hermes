@@ -5,8 +5,12 @@ through the permission decorator; the browser never supplies its own role or
 device ownership.
 """
 import hashlib
+import json
 import os
+import re
 import secrets
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -32,8 +36,42 @@ from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf.csrf import CSRFProtect
 from sqlalchemy import or_, select
+from werkzeug.middleware.proxy_fix import ProxyFix
 
+from app.netguard import validate_device_host
 from app.totp_crypto import InvalidToken, build_fernet, decrypt_secret, encrypt_secret
+
+PRODUCTION = os.environ.get('NEXUS_ENV') == 'production'
+
+
+def _bounded_int_env(name, default, minimum):
+    try:
+        value = int((os.environ.get(name) or '').strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
+def trusted_proxy_hops():
+    """Trusted reverse-proxy hop count. 0 ignores all X-Forwarded-* headers."""
+    raw = (os.environ.get('TRUSTED_PROXIES') or '0').strip().lower()
+    if raw in ('', 'none', 'false', 'off'):
+        return 0
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return 0
+
+
+def resolve_ratelimit_storage_uri():
+    """Shared rate-limit backend; production refuses in-process counters."""
+    uri = (os.environ.get('RATELIMIT_STORAGE_URI') or 'redis://redis:6379/0').strip()
+    if not uri:
+        uri = 'redis://redis:6379/0'
+    if os.environ.get('NEXUS_ENV') == 'production' and uri.startswith('memory://'):
+        raise RuntimeError('RATELIMIT_STORAGE_URI must be a shared backend in production; memory:// is not allowed')
+    return uri
+
 
 app = Flask(__name__)
 app.config.update(
@@ -44,14 +82,22 @@ app.config.update(
     SESSION_COOKIE_SAMESITE='Lax',
     SESSION_COOKIE_SECURE=os.environ.get('NEXUS_SECURE_COOKIES', '1') == '1',
     PERMANENT_SESSION_LIFETIME=3600,
+    SESSION_ABSOLUTE_TIMEOUT=_bounded_int_env('NEXUS_SESSION_ABSOLUTE_TIMEOUT', 43200, 1),
     WTF_CSRF_TIME_LIMIT=3600,
 )
-if os.environ.get('NEXUS_ENV') == 'production' and not os.environ.get('NEXUS_SECRET_KEY'):
+if PRODUCTION and not os.environ.get('NEXUS_SECRET_KEY'):
     raise RuntimeError('NEXUS_SECRET_KEY required in production')
+if PRODUCTION and os.environ.get('NEXUS_SECURE_COOKIES') != '1':
+    raise RuntimeError('NEXUS_SECURE_COOKIES=1 required in production')
 db = SQLAlchemy(app)
 migrate = Migrate(app, db)
 csrf = CSRFProtect(app)
-limiter = Limiter(get_remote_address, app=app, default_limits=['120 per minute'], storage_uri=os.environ.get('RATELIMIT_STORAGE_URI', 'memory://'))
+limiter = Limiter(get_remote_address, app=app, default_limits=['120 per minute'], storage_uri=resolve_ratelimit_storage_uri())
+trusted_hops = trusted_proxy_hops()
+if trusted_hops:
+    # Only trust X-Forwarded-* when the deployment declares its proxy depth.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted_hops, x_proto=trusted_hops,
+                            x_host=trusted_hops, x_port=trusted_hops, x_prefix=trusted_hops)
 ph = PasswordHasher()
 totp_fernet = build_fernet(app.config['SECRET_KEY'])
 oauth = OAuth(app)
@@ -155,14 +201,44 @@ def _current_correlation():
     return value
 
 
+REDACTED = '[REDACTED]'
+_SENSITIVE_KEY = r'(?:password|passwd|secret|totp|otp|token|api[_-]?key|authorization|recovery[_-]?code|session[_-]?id)'
+_REDACTION_RE = re.compile(r'(?i)\b(' + _SENSITIVE_KEY + r')\b(\s*[:=]\s*)([^\s,;]+)')
+_BEARER_RE = re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+')
+
+
+def redact_detail(detail):
+    """Mask credential-shaped values before storage and stdout emission."""
+    if detail is None:
+        return None
+    text = _BEARER_RE.sub('Bearer ' + REDACTED, str(detail))
+    text = _REDACTION_RE.sub(lambda match: f'{match.group(1)}{match.group(2)}{REDACTED}', text)
+    return text[:255]
+
+
 def log(event, user_id=None, detail=None):
-    """Append an audit event.  Never pass secrets or credentials here."""
+    """Record a structured audit event to the database and stdout.
+
+    Callers must pass identifiers, not credentials; redact_detail() is a
+    defence in depth, not permission to log secrets.
+    """
+    safe_detail = redact_detail(detail)
+    record = {
+        'timestamp': _utcnow().isoformat(),
+        'event': event,
+        'user_id': user_id,
+        'ip': request.remote_addr if has_request_context() else None,
+        'correlation_id': _current_correlation(),
+        'detail': safe_detail,
+    }
+    sys.stdout.write(json.dumps(record, separators=(',', ':'), sort_keys=True) + '\n')
+    sys.stdout.flush()
     db.session.add(Audit(
         event=event,
         user_id=user_id,
-        ip=request.remote_addr if has_request_context() else None,
-        correlation_id=_current_correlation(),
-        detail=(detail[:255] if detail else None),
+        ip=record['ip'],
+        correlation_id=record['correlation_id'],
+        detail=safe_detail,
     ))
     db.session.commit()
 
@@ -180,7 +256,13 @@ def has_permission(user, permission):
 
 
 def _session_is_current(user):
-    return session.get('mfa_verified') and session.get('sv') == user.session_version
+    if not session.get('mfa_verified') or session.get('sv') != user.session_version:
+        return False
+    try:
+        elapsed = time.time() - float(session.get('login_at'))
+    except (TypeError, ValueError):
+        return False
+    return 0 <= elapsed <= app.config['SESSION_ABSOLUTE_TIMEOUT']
 
 
 def _unauthenticated_response():
@@ -222,6 +304,7 @@ def _complete_login(user, method):
     session['mfa_verified'] = True
     session['sv'] = user.session_version
     session['corr'] = correlation
+    session['login_at'] = int(time.time())
     session.permanent = True
     log('login_success' if method == 'totp' else 'login_recovery', user.id)
     if first_enrollment:
@@ -338,7 +421,7 @@ def headers(response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'no-referrer'
     response.headers['X-Frame-Options'] = 'DENY'
-    response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
+    response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"
     response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -565,9 +648,14 @@ def create_device():
         folder = db.session.get(DeviceFolder, folder_id)
         if not folder or (folder.owner_id != user.id and user.role not in ('owner', 'admin')):
             return _api_error('folder not found or not owned by you', 403)
+    host = (body.get('host') or '').strip() or None
+    if host:
+        allowed, reason = validate_device_host(host)
+        if not allowed:
+            log('device_host_rejected', user.id, detail=reason)
+            return _api_error('host is not permitted', 400)
     # Ownership is always derived from the authenticated session.
-    device = Device(name=name, protocol=protocol, host=(body.get('host') or '').strip() or None,
-                    owner_id=user.id, folder_id=folder_id)
+    device = Device(name=name, protocol=protocol, host=host, owner_id=user.id, folder_id=folder_id)
     db.session.add(device)
     db.session.commit()
     log('device_created', user.id, detail=protocol)
@@ -605,7 +693,13 @@ def update_device(device_id):
     if 'protocol' in body:
         device.protocol = (body.get('protocol') or 'ssh').strip().lower()
     if 'host' in body:
-        device.host = (body.get('host') or '').strip() or None
+        host = (body.get('host') or '').strip() or None
+        if host:
+            allowed, reason = validate_device_host(host)
+            if not allowed:
+                log('device_host_rejected', user.id, detail=reason)
+                return _api_error('host is not permitted', 400)
+        device.host = host
     db.session.commit()
     log('device_updated', user.id)
     return jsonify(_device_json(device))
