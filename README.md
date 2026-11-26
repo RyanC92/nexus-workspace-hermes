@@ -4,14 +4,17 @@
 
 ## Local start
 
-1. Copy `.env.example` to `.env`; generate unique random values for `NEXUS_SECRET_KEY`, `NEXUS_TOTP_KEY` (Fernet key) and `POSTGRES_PASSWORD`.
-2. For loopback-only HTTP development set `NEXUS_SECURE_COOKIES=0`. **Never use this in production.**
-3. Run `docker compose up --build -d`. The container entrypoint applies Alembic migrations before gunicorn starts.
+1. Copy `.env.example` to `.env` and `chmod 600 .env`; generate unique random values for `NEXUS_SECRET_KEY`, `NEXUS_TOTP_KEY` (Fernet key), `POSTGRES_PASSWORD` and `REDIS_PASSWORD`. See `docs/SECRETS.md` for the format and minimum lengths.
+2. For loopback-only HTTP development set `NEXUS_ENV=development` and `NEXUS_SECURE_COOKIES=0`. **Never use this in production.** Compose defaults to `NEXUS_ENV=production` and secure cookies.
+3. Validate the secret policy, then run `docker compose up --build -d`. The container entrypoint applies Alembic migrations before gunicorn starts.
+
+       scripts/check-secrets.sh .env
+       docker compose up --build -d
 4. Run `docker compose exec -it nexus flask --app app.main create-user` and enter email, role and a strong password.
 5. Open `http://127.0.0.1:8080`, sign in and enroll TOTP.
 6. Shut down with `docker compose down` (do not use `-v` unless you intend to delete database data).
 
-The Docker app is bound to localhost by default; put a properly configured TLS reverse proxy in front of it before any network deployment. **Do not expose this development build to the internet.**
+The Docker app is bound to localhost by default; put a properly configured TLS reverse proxy in front of it before any network deployment. **Do not expose this development build to the internet.** The compose stack uses a `frontend` bridge (proxy to nexus) and an internal `backend` bridge (nexus to PostgreSQL/Redis); only nexus publishes a loopback port. See `docs/TOPOLOGY.md` for the network and hardening contract, and `docs/BACKUP.md` for the optional pg_dump sidecar and restore drill.
 
 ## Migrations, dependency lock, and CI
 
@@ -19,7 +22,7 @@ The Docker app is bound to localhost by default; put a properly configured TLS r
 - A database created by the old `create_all()` scaffold has no `alembic_version` table. Mark the baseline once: `docker compose run --rm -e NEXUS_DB_STAMP_BASELINE=1 nexus flask db upgrade`. For a fresh database, just `docker compose up`.
 - Runtime dependencies live in `requirements.in` and are hash-locked in `requirements.lock`. Rebuild the lock with `pip-compile --generate-hashes requirements.in` after installing pip-tools; `requirements-dev.in`/`requirements-dev.lock` cover CI tooling.
 - The Docker build installs with `pip install --require-hashes -r requirements.lock`, runs as the unprivileged `nexus` user, and defines a `/healthz` HEALTHCHECK (also set in `compose.yaml`).
-- `.github/workflows/ci.yml` runs Ruff, Bandit, pytest, pip-audit, a Docker build, a container healthcheck smoke test, and a Trivy image scan that fails on fixable HIGH/CRITICAL findings.
+- `.github/workflows/ci.yml` runs the deployment secret policy, Ruff, Bandit, pytest, pip-audit, a Docker build, a container healthcheck smoke test, and a Trivy image scan that fails on fixable HIGH/CRITICAL findings.
 
 ## OIDC (development integration)
 
@@ -28,6 +31,18 @@ Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and configure the prov
 ## Guacamole RDP
 
 The `guacamole/` directory contains the prior gateway setup notes and compose configuration. Deploy and initialize it independently, create RDP connections in Guacamole, then use the NEXUS Settings page to set the Guacamole URL and endpoint ID mappings. **NEXUS does not proxy the RDP stream or manage Guacamole credentials.** See `docs/AGENT_HANDOFF.md` for integration milestones.
+
+## Backups
+
+The optional `backup` profile runs a pg_dump sidecar on the backend network:
+
+    docker compose --profile backup up -d backup   # daily loop
+    docker compose --profile backup run --rm -e BACKUP_ONCE=1 backup
+
+Dumps are compressed, checksummed and retained for `BACKUP_RETENTION_DAYS`
+(default 7). Redis is stateless and is not backed up. Verify the checksum and
+rehearse a restore into a scratch database before relying on a dump; the full
+procedure, disaster recovery and volume-snapshot notes are in `docs/BACKUP.md`.
 
 ## Known limitations / production blockers
 

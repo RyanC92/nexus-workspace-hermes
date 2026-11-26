@@ -15,6 +15,8 @@ stack and is only referenced where trust crosses the boundary.
 - Audit trail: login, MFA, lifecycle, device and (future) session events.
 - Infrastructure reachability: the container network and whatever the broker
   can dial.
+- Backup material: full logical dumps containing password hashes, encrypted
+  TOTP seeds, recovery-code hashes and audit rows.
 
 ## Actors and trust boundaries
 
@@ -72,12 +74,17 @@ stack and is only referenced where trust crosses the boundary.
 
 ### 4. Lateral movement from the web tier
 
-- compose.yaml puts app, Redis and PostgreSQL on one internal bridge network
-  with no published database/Redis ports; only the web port binds to
-  127.0.0.1.
-- The rate-limit backend is shared Redis; production refuses memory:// so a
-  restart or replica cannot reset abuse counters.
+- Two networks split the stack: `nexus_frontend` (proxy <-> nexus) and
+  `nexus_backend` (`internal: true`, nexus <-> PostgreSQL/Redis/backup).
+  Only nexus is dual-homed; db and redis publish no ports and have no route off
+  the host.
+- Every service runs with `cap_drop: ALL`, `no-new-privileges` and a
+  read-only root filesystem. PostgreSQL writes only its data volume and two
+  tmpfs mounts; Redis is stateless and requires a password even on the internal
+  bridge.
 - The container runs as a non-root user and does not mount the Docker socket.
+- The optional backup sidecar joins only the backend network and holds full
+  database dumps; the backups volume needs the same protection as the database.
 - Residual: a compromised app can reach PostgreSQL/Redis. Use per-service
   credentials, network policy and least-privilege DB roles before exposing
   this beyond a single host.
@@ -136,4 +143,8 @@ stack and is only referenced where trust crosses the boundary.
 - tests/test_appsec.py covers limiter resolution, 429 enforcement, CSP,
   template externalization, SSRF blocking, allowlist behaviour, loopback
   policy, redaction, audit record shape, absolute timeout and proxy defaults.
-- Run: pytest -q, ruff check app tests, bandit -r app -ll -q.
+- tests/test_secret_checks.py covers the production secret policy, placeholder
+  rejection, URL-safe password rules, the shell checker, and that errors do not
+  echo values.
+- Run: pytest -q, ruff check app tests, bandit -r app -ll -q,
+  scripts/check-secrets.sh (with throwaway values in CI).

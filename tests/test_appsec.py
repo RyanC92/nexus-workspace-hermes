@@ -49,8 +49,12 @@ def test_ratelimit_resolution_and_production_fail_closed(monkeypatch):
     from app.main import resolve_ratelimit_storage_uri
 
     monkeypatch.delenv('RATELIMIT_STORAGE_URI', raising=False)
+    monkeypatch.delenv('REDIS_URL', raising=False)
     monkeypatch.delenv('NEXUS_ENV', raising=False)
-    assert resolve_ratelimit_storage_uri() == 'redis://redis:6379/0'
+    assert resolve_ratelimit_storage_uri() == 'memory://'
+
+    monkeypatch.setenv('REDIS_URL', 'redis://redis:6379/1')
+    assert resolve_ratelimit_storage_uri() == 'redis://redis:6379/1'
 
     monkeypatch.setenv('RATELIMIT_STORAGE_URI', 'memory://')
     assert resolve_ratelimit_storage_uri() == 'memory://'
@@ -58,6 +62,24 @@ def test_ratelimit_resolution_and_production_fail_closed(monkeypatch):
     monkeypatch.setenv('NEXUS_ENV', 'production')
     with pytest.raises(RuntimeError):
         resolve_ratelimit_storage_uri()
+
+    monkeypatch.delenv('RATELIMIT_STORAGE_URI', raising=False)
+    monkeypatch.delenv('REDIS_URL', raising=False)
+    with pytest.raises(RuntimeError):
+        resolve_ratelimit_storage_uri()
+
+
+def test_healthz_is_rate_limit_exempt(app, client):
+    from app.main import limiter
+
+    previous = limiter.enabled
+    limiter.enabled = True
+    limiter.reset()
+    try:
+        statuses = [client.get('/healthz').status_code for _ in range(125)]
+    finally:
+        limiter.enabled = previous
+    assert set(statuses) == {200}
 
 
 def test_login_rate_limit_returns_429(app, client):
@@ -280,6 +302,15 @@ def test_production_startup_guards_and_compose_backend():
 
     compose = (ROOT / 'compose.yaml').read_text()
     assert 'redis:7-alpine' in compose
-    assert 'redis://redis:6379/0' in compose
+    assert '--requirepass' in compose
     assert 'redis-cli' in compose
     assert 'TRUSTED_PROXIES' in compose
+    # Network split: only nexus is dual-homed; the backend is internal.
+    assert 'nexus_backend' in compose
+    assert 'internal: true' in compose
+    assert 'read_only: true' in compose
+    assert 'cap_drop:' in compose
+    assert 'no-new-privileges:true' in compose
+    # Only the nexus loopback port is published.
+    assert compose.count('ports:') == 1
+    assert '127.0.0.1:8080:8080' in compose
