@@ -9,11 +9,14 @@ def app(tmp_path_factory):
     db_path = tmp_path_factory.mktemp("data") / "test.sqlite"
     os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
     os.environ.setdefault("NEXUS_SECRET_KEY", "test-only-secret")
+    os.environ.setdefault("NEXUS_TOTP_KEY", "dhF4s-708CUD3US2Hs8aN2VSJzDkRJQOF6Epx9GLkNc=")
     os.environ["NEXUS_SECURE_COOKIES"] = "0"
 
     from app.main import app as flask_app
+    from app.main import limiter
 
     flask_app.config.update(TESTING=True, WTF_CSRF_ENABLED=False)
+    limiter.enabled = False
     result = flask_app.test_cli_runner().invoke(args=["db", "upgrade"])
     assert result.exit_code == 0, result.output
     yield flask_app

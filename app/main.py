@@ -1,19 +1,39 @@
-"""NEXUS Day 1 identity-gated prototype. No remote protocol server is implemented."""
+"""NEXUS Day 1 identity-gated prototype with server-side authorization.
+
+No remote protocol server is implemented.  Every authenticated route runs
+through the permission decorator; the browser never supplies its own role or
+device ownership.
+"""
+import hashlib
 import os
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 import pyotp
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
 from authlib.integrations.flask_client import OAuth
-from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
+from flask import (
+    Flask,
+    abort,
+    flash,
+    has_request_context,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf.csrf import CSRFProtect
+from sqlalchemy import or_, select
+
+from app.totp_crypto import InvalidToken, build_fernet, decrypt_secret, encrypt_secret
 
 app = Flask(__name__)
 app.config.update(
@@ -33,6 +53,7 @@ migrate = Migrate(app, db)
 csrf = CSRFProtect(app)
 limiter = Limiter(get_remote_address, app=app, default_limits=['120 per minute'], storage_uri=os.environ.get('RATELIMIT_STORAGE_URI', 'memory://'))
 ph = PasswordHasher()
+totp_fernet = build_fernet(app.config['SECRET_KEY'])
 oauth = OAuth(app)
 issuer = os.environ.get('OIDC_ISSUER', '').strip()
 if issuer:
@@ -40,38 +61,277 @@ if issuer:
                    server_metadata_url=issuer.rstrip('/') + '/.well-known/openid-configuration',
                    client_kwargs={'scope': 'openid email profile'})
 
+VALID_ROLES = ('owner', 'admin', 'operator', 'auditor')
+ROLE_PERMISSIONS = {
+    'owner': frozenset({'*'}),
+    'admin': frozenset({'workspace:use', 'account:self', 'device:read', 'device:write', 'device:control',
+                        'device:share', 'admin:users', 'audit:read'}),
+    'operator': frozenset({'workspace:use', 'account:self', 'device:read', 'device:write', 'device:control',
+                           'device:share'}),
+    'auditor': frozenset({'workspace:use', 'account:self', 'device:read', 'audit:read'}),
+}
+SHARE_PERMISSIONS = ('read', 'control')
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(value):
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     email = db.Column(db.String(255), unique=True, nullable=False)
     password_hash = db.Column(db.Text, nullable=True)
     role = db.Column(db.String(30), nullable=False, default='operator')
-    totp_secret = db.Column(db.String(64), nullable=True)
+    # Fernet ciphertext (v1: prefix), never plaintext.
+    totp_secret = db.Column(db.Text, nullable=True)
     totp_enabled = db.Column(db.Boolean, nullable=False, default=False)
+    oidc_issuer = db.Column(db.String(512), nullable=True)
     oidc_subject = db.Column(db.String(512), unique=True, nullable=True)
     active = db.Column(db.Boolean, nullable=False, default=True)
+    session_version = db.Column(db.Integer, nullable=False, default=0)
+    invite_token_hash = db.Column(db.String(128), nullable=True)
+    invite_expires_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+
 
 class Audit(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, nullable=True)
     event = db.Column(db.String(80), nullable=False)
-    timestamp = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    ip = db.Column(db.String(64), nullable=True)
+    correlation_id = db.Column(db.String(64), nullable=True)
+    detail = db.Column(db.String(255), nullable=True)
+    timestamp = db.Column(db.DateTime(timezone=True), default=_utcnow)
 
-def log(event, user_id=None):
-    db.session.add(Audit(event=event, user_id=user_id))
+
+class RecoveryCode(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    code_hash = db.Column(db.Text, nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+    used_at = db.Column(db.DateTime(timezone=True), nullable=True)
+
+
+class DeviceFolder(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+
+
+class Device(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    protocol = db.Column(db.String(20), nullable=False, default='ssh')
+    host = db.Column(db.String(255), nullable=True)
+    owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    folder_id = db.Column(db.Integer, db.ForeignKey('device_folder.id'), nullable=True, index=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+    updated_at = db.Column(db.DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class DeviceShare(db.Model):
+    __table_args__ = (db.UniqueConstraint('device_id', 'user_id', name='uq_device_share_device_user'),)
+    id = db.Column(db.Integer, primary_key=True)
+    device_id = db.Column(db.Integer, db.ForeignKey('device.id'), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    permission = db.Column(db.String(20), nullable=False, default='read')
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+
+
+def _current_correlation():
+    if not has_request_context():
+        return None
+    value = session.get('corr')
+    if not value:
+        value = secrets.token_hex(12)
+        session['corr'] = value
+    return value
+
+
+def log(event, user_id=None, detail=None):
+    """Append an audit event.  Never pass secrets or credentials here."""
+    db.session.add(Audit(
+        event=event,
+        user_id=user_id,
+        ip=request.remote_addr if has_request_context() else None,
+        correlation_id=_current_correlation(),
+        detail=(detail[:255] if detail else None),
+    ))
     db.session.commit()
+
 
 def current_user():
     uid = session.get('uid')
     return db.session.get(User, uid) if uid else None
 
+
+def has_permission(user, permission):
+    if not user or not user.active:
+        return False
+    perms = ROLE_PERMISSIONS.get(user.role, frozenset())
+    return '*' in perms or permission in perms
+
+
+def _session_is_current(user):
+    return session.get('mfa_verified') and session.get('sv') == user.session_version
+
+
+def _unauthenticated_response():
+    if request.path.startswith('/api/'):
+        return jsonify({'error': 'authentication required'}), 401
+    return redirect(url_for('login'))
+
+
+def require_permission(permission):
+    def decorator(view):
+        @wraps(view)
+        def inner(*args, **kwargs):
+            user = current_user()
+            if not user or not user.active or not _session_is_current(user):
+                if user and session.get('uid'):
+                    session.clear()
+                return _unauthenticated_response()
+            if not has_permission(user, permission):
+                if request.path.startswith('/api/'):
+                    return jsonify({'error': 'forbidden'}), 403
+                abort(403)
+            return view(*args, **kwargs)
+        return inner
+    return decorator
+
+
 def require_auth(view):
-    @wraps(view)
-    def inner(*args, **kwargs):
-        user = current_user()
-        if not user or not user.active or not session.get('mfa_verified'):
-            return redirect(url_for('login'))
-        return view(*args, **kwargs)
-    return inner
+    return require_permission('workspace:use')(view)
+
+
+def _complete_login(user, method):
+    """Finalize a pending authentication after password + second factor."""
+    correlation = session.get('corr') or secrets.token_hex(12)
+    first_enrollment = not user.totp_enabled
+    user.totp_enabled = True
+    db.session.commit()
+    session.clear()
+    session['uid'] = user.id
+    session['mfa_verified'] = True
+    session['sv'] = user.session_version
+    session['corr'] = correlation
+    session.permanent = True
+    log('login_success' if method == 'totp' else 'login_recovery', user.id)
+    if first_enrollment:
+        codes = issue_recovery_codes(user)
+        return render_template('recovery_codes.html', codes=codes)
+    return redirect(url_for('workspace'))
+
+
+def _user_totp_secret(user):
+    if not user.totp_secret:
+        return None
+    try:
+        return decrypt_secret(totp_fernet, user.totp_secret)
+    except InvalidToken:
+        # Legacy plaintext (or undecryptable) seeds are discarded and the user
+        # is forced to re-enroll instead of trusting unreadable material.
+        user.totp_secret = None
+        user.totp_enabled = False
+        db.session.commit()
+        return None
+
+
+def _normalize_recovery_code(value):
+    return ''.join(ch for ch in (value or '').lower() if ch.isalnum())
+
+
+def _format_recovery_code(raw):
+    return '-'.join(raw[i:i + 4] for i in range(0, len(raw), 4))
+
+
+def issue_recovery_codes(user, count=8):
+    """Replace all recovery codes and return the new plaintext codes once."""
+    RecoveryCode.query.filter_by(user_id=user.id).delete()
+    codes = []
+    for _ in range(count):
+        raw = secrets.token_hex(6)
+        codes.append(_format_recovery_code(raw))
+        db.session.add(RecoveryCode(user_id=user.id, code_hash=ph.hash(raw)))
+    db.session.commit()
+    return codes
+
+
+def consume_recovery_code(user, code):
+    normalized = _normalize_recovery_code(code)
+    if not normalized:
+        return False
+    candidates = RecoveryCode.query.filter_by(user_id=user.id, used_at=None).all()
+    for candidate in candidates:
+        try:
+            matches = ph.verify(candidate.code_hash, normalized)
+        except (VerifyMismatchError, VerificationError):
+            continue
+        if matches:
+            candidate.used_at = _utcnow()
+            db.session.commit()
+            return True
+    return False
+
+
+# --- device authorization helpers -------------------------------------------------
+
+def _shared_device_query(user_id):
+    return select(DeviceShare.device_id).where(DeviceShare.user_id == user_id)
+
+
+def visible_devices(user):
+    if user.role in ('owner', 'admin', 'auditor'):
+        return Device.query
+    return Device.query.filter(or_(Device.owner_id == user.id, Device.id.in_(_shared_device_query(user.id))))
+
+
+def can_manage_device(user, device):
+    return user.role in ('owner', 'admin') or device.owner_id == user.id
+
+
+def can_access_device(user, device, permission='read'):
+    if not user or not user.active:
+        return False
+    if can_manage_device(user, device):
+        return True
+    if permission == 'read' and user.role == 'auditor':
+        return True
+    share = DeviceShare.query.filter_by(device_id=device.id, user_id=user.id).first()
+    if not share:
+        return False
+    if permission == 'read':
+        return True
+    return permission == 'control' and share.permission == 'control'
+
+
+def _device_json(device):
+    return {
+        'id': device.id,
+        'name': device.name,
+        'protocol': device.protocol,
+        'host': device.host,
+        'owner_id': device.owner_id,
+        'folder_id': device.folder_id,
+    }
+
+
+def _json_body():
+    return request.get_json(silent=True) or request.form
+
+
+def _api_error(message, status=400):
+    return jsonify({'error': message}), status
+
+
+# --- request security headers -----------------------------------------------------
 
 @app.after_request
 def headers(response):
@@ -82,14 +342,17 @@ def headers(response):
     response.headers['Cache-Control'] = 'no-store'
     return response
 
+
 @app.get('/healthz')
 def health():
     return {'status': 'ok'}
+
 
 @app.route('/login', methods=['GET', 'POST'])
 @limiter.limit('8 per minute')
 def login():
     if request.method == 'POST':
+        _current_correlation()
         email = request.form.get('email', '').strip().lower()
         password = request.form.get('password', '')
         user = db.session.query(User).filter_by(email=email, active=True).first()
@@ -100,7 +363,9 @@ def login():
             except (VerifyMismatchError, VerificationError):
                 pass
         if valid:
+            correlation = session.get('corr')
             session.clear()
+            session['corr'] = correlation
             session['pending_uid'] = user.id
             log('password_valid', user.id)
             return redirect(url_for('mfa'))
@@ -108,29 +373,32 @@ def login():
         flash('Invalid credentials')
     return render_template('auth.html', title='Sign in', action='login', oidc=bool(issuer))
 
+
 @app.route('/mfa', methods=['GET', 'POST'])
 @limiter.limit('10 per minute')
 def mfa():
     user = db.session.get(User, session.get('pending_uid')) if session.get('pending_uid') else None
     if not user or not user.active:
         return redirect(url_for('login'))
-    if not user.totp_secret:
-        user.totp_secret = pyotp.random_base32()
+    secret = _user_totp_secret(user)
+    if not secret:
+        secret = pyotp.random_base32()
+        user.totp_secret = encrypt_secret(totp_fernet, secret)
         db.session.commit()
     if request.method == 'POST':
         code = request.form.get('code', '').replace(' ', '')
-        if pyotp.TOTP(user.totp_secret).verify(code, valid_window=1):
-            user.totp_enabled = True
-            db.session.commit()
-            session.clear()
-            session['uid'] = user.id
-            session['mfa_verified'] = True
-            session.permanent = True
-            log('login_success', user.id)
-            return redirect(url_for('workspace'))
-        flash('Invalid authenticator code')
-    uri = pyotp.TOTP(user.totp_secret).provisioning_uri(name=user.email, issuer_name='NEXUS') if not user.totp_enabled else None
-    return render_template('auth.html', title='Authenticator verification', action='mfa', provisioning_uri=uri, secret=user.totp_secret if uri else None)
+        recovery_code = request.form.get('recovery_code', '')
+        if recovery_code:
+            if user.totp_enabled and consume_recovery_code(user, recovery_code):
+                return _complete_login(user, 'recovery')
+        elif code and pyotp.TOTP(secret).verify(code, valid_window=1):
+            return _complete_login(user, 'totp')
+        log('mfa_failed', user.id)
+        flash('Invalid authenticator or recovery code')
+    uri = pyotp.TOTP(secret).provisioning_uri(name=user.email, issuer_name='NEXUS') if not user.totp_enabled else None
+    return render_template('auth.html', title='Authenticator verification', action='mfa',
+                           provisioning_uri=uri, secret=secret if uri else None)
+
 
 @app.get('/oidc/start')
 @limiter.limit('10 per minute')
@@ -139,6 +407,7 @@ def oidc_start():
         abort(404)
     return oauth.external.authorize_redirect(url_for('oidc_callback', _external=True))
 
+
 @app.get('/oidc/callback')
 @limiter.limit('10 per minute')
 def oidc_callback():
@@ -146,16 +415,24 @@ def oidc_callback():
         abort(404)
     token = oauth.external.authorize_access_token()
     claims = token.get('userinfo') or oauth.external.userinfo(token=token)
-    sub = str(claims['sub'])
-    # JIT account creation deliberately disabled. Admin pre-provisions OIDC subject bindings.
-    user = db.session.query(User).filter_by(oidc_subject=sub, active=True).first()
+    provider_issuer = str(claims.get('iss', '')).rstrip('/')
+    sub = str(claims.get('sub', ''))
+    if not sub or provider_issuer != issuer.rstrip('/'):
+        log('oidc_issuer_mismatch')
+        abort(403, 'OIDC issuer is not trusted')
+    # Identities are matched on the issuer + subject pair; email never links
+    # accounts and JIT provisioning remains disabled.
+    user = db.session.query(User).filter_by(oidc_issuer=provider_issuer, oidc_subject=sub, active=True).first()
     if not user:
         log('oidc_unmapped')
         abort(403, 'OIDC identity not provisioned by administrator')
+    correlation = _current_correlation()
     session.clear()
+    session['corr'] = correlation
     session['pending_uid'] = user.id
     log('oidc_valid', user.id)
     return redirect(url_for('mfa'))
+
 
 @app.post('/logout')
 @require_auth
@@ -164,33 +441,514 @@ def logout():
     session.clear()
     return redirect(url_for('login'))
 
+
 @app.get('/')
 @require_auth
 def workspace():
     return render_template('workspace.html', signed_in_email=current_user().email)
 
+
+# --- account lifecycle ------------------------------------------------------------
+
+@app.get('/api/me')
+@require_permission('account:self')
+def api_me():
+    user = current_user()
+    perms = ROLE_PERMISSIONS.get(user.role, frozenset())
+    return jsonify({
+        'id': user.id,
+        'email': user.email,
+        'role': user.role,
+        'active': user.active,
+        'mfa_enabled': user.totp_enabled,
+        'permissions': sorted(perms),
+    })
+
+
+@app.post('/account/password')
+@require_permission('account:self')
+def change_password():
+    user = current_user()
+    body = _json_body()
+    current_password = body.get('current_password', '')
+    new_password = body.get('new_password', '')
+    if not user.password_hash:
+        return _api_error('password login is not configured for this account', 400)
+    try:
+        if not ph.verify(user.password_hash, current_password):
+            return _api_error('current password is incorrect', 403)
+    except (VerifyMismatchError, VerificationError):
+        return _api_error('current password is incorrect', 403)
+    if len(new_password) < 12:
+        return _api_error('new password must be at least 12 characters', 400)
+    user.password_hash = ph.hash(new_password)
+    user.session_version += 1
+    db.session.commit()
+    session['sv'] = user.session_version
+    log('password_changed', user.id)
+    return jsonify({'status': 'ok', 'sessions_revoked': True})
+
+
+@app.post('/account/mfa/reset')
+@require_permission('account:self')
+def reset_own_mfa():
+    """Verified self-service TOTP reset: current password required."""
+    user = current_user()
+    password = _json_body().get('current_password', '')
+    try:
+        valid = bool(user.password_hash) and ph.verify(user.password_hash, password)
+    except (VerifyMismatchError, VerificationError):
+        valid = False
+    if not valid:
+        return _api_error('current password is incorrect', 403)
+    user.totp_secret = None
+    user.totp_enabled = False
+    RecoveryCode.query.filter_by(user_id=user.id).delete()
+    user.session_version += 1
+    db.session.commit()
+    session.clear()
+    log('mfa_reset_self', user.id)
+    return jsonify({'status': 'ok', 're_enroll': True})
+
+
+@app.post('/account/recovery-codes')
+@require_permission('account:self')
+def regenerate_recovery_codes():
+    user = current_user()
+    password = _json_body().get('current_password', '')
+    try:
+        valid = bool(user.password_hash) and ph.verify(user.password_hash, password)
+    except (VerifyMismatchError, VerificationError):
+        valid = False
+    if not valid:
+        return _api_error('current password is incorrect', 403)
+    codes = issue_recovery_codes(user)
+    log('recovery_codes_issued', user.id)
+    return jsonify({'status': 'ok', 'codes': codes})
+
+
+@app.post('/account/logout-all')
+@require_permission('account:self')
+def logout_all():
+    user = current_user()
+    user.session_version += 1
+    db.session.commit()
+    log('sessions_revoked_self', user.id)
+    session.clear()
+    return redirect(url_for('login'))
+
+
+# --- device API (server-side authorization) ---------------------------------------
+
+@app.get('/api/devices')
+@require_permission('device:read')
+def list_devices():
+    user = current_user()
+    return jsonify({'devices': [_device_json(d) for d in visible_devices(user).order_by(Device.id).all()]})
+
+
+@app.post('/api/devices')
+@require_permission('device:write')
+def create_device():
+    user = current_user()
+    body = _json_body()
+    name = (body.get('name') or '').strip()
+    if not name:
+        return _api_error('name is required')
+    protocol = (body.get('protocol') or 'ssh').strip().lower()
+    folder_id = body.get('folder_id')
+    if folder_id is not None:
+        try:
+            folder_id = int(folder_id)
+        except (TypeError, ValueError):
+            return _api_error('folder_id must be an integer')
+        folder = db.session.get(DeviceFolder, folder_id)
+        if not folder or (folder.owner_id != user.id and user.role not in ('owner', 'admin')):
+            return _api_error('folder not found or not owned by you', 403)
+    # Ownership is always derived from the authenticated session.
+    device = Device(name=name, protocol=protocol, host=(body.get('host') or '').strip() or None,
+                    owner_id=user.id, folder_id=folder_id)
+    db.session.add(device)
+    db.session.commit()
+    log('device_created', user.id, detail=protocol)
+    return jsonify(_device_json(device)), 201
+
+
+@app.get('/api/devices/<int:device_id>')
+@require_permission('device:read')
+def get_device(device_id):
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_access_device(user, device, 'read'):
+        return _api_error('forbidden', 403)
+    return jsonify(_device_json(device))
+
+
+@app.patch('/api/devices/<int:device_id>')
+@app.put('/api/devices/<int:device_id>')
+@require_permission('device:write')
+def update_device(device_id):
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_manage_device(user, device):
+        return _api_error('forbidden', 403)
+    body = _json_body()
+    if 'name' in body:
+        name = (body.get('name') or '').strip()
+        if not name:
+            return _api_error('name cannot be empty')
+        device.name = name
+    if 'protocol' in body:
+        device.protocol = (body.get('protocol') or 'ssh').strip().lower()
+    if 'host' in body:
+        device.host = (body.get('host') or '').strip() or None
+    db.session.commit()
+    log('device_updated', user.id)
+    return jsonify(_device_json(device))
+
+
+@app.delete('/api/devices/<int:device_id>')
+@require_permission('device:write')
+def delete_device(device_id):
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_manage_device(user, device):
+        return _api_error('forbidden', 403)
+    DeviceShare.query.filter_by(device_id=device.id).delete()
+    db.session.delete(device)
+    db.session.commit()
+    log('device_deleted', user.id)
+    return jsonify({'status': 'ok'})
+
+
+@app.get('/api/devices/<int:device_id>/shares')
+@require_permission('device:share')
+def list_device_shares(device_id):
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_manage_device(user, device):
+        return _api_error('forbidden', 403)
+    shares = DeviceShare.query.filter_by(device_id=device.id).all()
+    return jsonify({'shares': [{'user_id': s.user_id, 'permission': s.permission} for s in shares]})
+
+
+@app.post('/api/devices/<int:device_id>/shares')
+@require_permission('device:share')
+def share_device(device_id):
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_manage_device(user, device):
+        return _api_error('forbidden', 403)
+    body = _json_body()
+    try:
+        target_id = int(body.get('user_id'))
+    except (TypeError, ValueError):
+        return _api_error('user_id must be an integer')
+    target = db.session.get(User, target_id)
+    permission = (body.get('permission') or 'read').strip().lower()
+    if not target or not target.active:
+        return _api_error('target user not found or disabled', 404)
+    if permission not in SHARE_PERMISSIONS:
+        return _api_error('permission must be read or control')
+    if permission == 'control' and not has_permission(user, 'device:control'):
+        return _api_error('forbidden', 403)
+    share = DeviceShare.query.filter_by(device_id=device.id, user_id=target.id).first()
+    if share:
+        share.permission = permission
+    else:
+        db.session.add(DeviceShare(device_id=device.id, user_id=target.id, permission=permission))
+    db.session.commit()
+    log('device_shared', user.id, detail=permission)
+    return jsonify({'status': 'ok', 'user_id': target.id, 'permission': permission})
+
+
+@app.get('/api/folders')
+@require_permission('device:read')
+def list_folders():
+    user = current_user()
+    query = DeviceFolder.query if user.role in ('owner', 'admin') else DeviceFolder.query.filter_by(owner_id=user.id)
+    return jsonify({'folders': [{'id': f.id, 'name': f.name, 'owner_id': f.owner_id} for f in query.order_by(DeviceFolder.id)]})
+
+
+@app.post('/api/folders')
+@require_permission('device:write')
+def create_folder():
+    user = current_user()
+    name = (_json_body().get('name') or '').strip()
+    if not name:
+        return _api_error('name is required')
+    folder = DeviceFolder(name=name, owner_id=user.id)
+    db.session.add(folder)
+    db.session.commit()
+    log('folder_created', user.id)
+    return jsonify({'id': folder.id, 'name': folder.name, 'owner_id': folder.owner_id}), 201
+
+
+# --- administration ---------------------------------------------------------------
+
+def _can_assign_role(actor, role):
+    if role not in VALID_ROLES:
+        return False
+    if role in ('owner', 'admin'):
+        return actor.role == 'owner'
+    return True
+
+
+def _owner_count():
+    return User.query.filter_by(role='owner', active=True).count()
+
+
+def _can_manage_target(actor, target):
+    """Admins may not modify owner accounts; only owners manage owners/admins."""
+    if target.role == 'owner':
+        return actor.role == 'owner'
+    if target.role == 'admin':
+        return actor.role == 'owner'
+    return True
+
+
+@app.get('/admin/users')
+@require_permission('admin:users')
+def admin_list_users():
+    users = User.query.order_by(User.id).all()
+    return jsonify({'users': [
+        {'id': u.id, 'email': u.email, 'role': u.role, 'active': u.active,
+         'mfa_enabled': u.totp_enabled, 'oidc_bound': bool(u.oidc_subject)}
+        for u in users
+    ]})
+
+
+@app.post('/admin/users')
+@require_permission('admin:users')
+def admin_create_user():
+    actor = current_user()
+    body = _json_body()
+    email = (body.get('email') or '').strip().lower()
+    role = (body.get('role') or 'operator').strip().lower()
+    password = body.get('password') or ''
+    if not email or '@' not in email:
+        return _api_error('a valid email is required')
+    if db.session.query(User).filter_by(email=email).first():
+        return _api_error('user already exists', 409)
+    if not _can_assign_role(actor, role):
+        return _api_error('role assignment not permitted', 403)
+    user = User(email=email, role=role, active=True)
+    invite_token = None
+    if password:
+        if len(password) < 12:
+            return _api_error('password must be at least 12 characters')
+        user.password_hash = ph.hash(password)
+    else:
+        invite_token = secrets.token_urlsafe(32)
+        user.invite_token_hash = hashlib.sha256(invite_token.encode('utf-8')).hexdigest()
+        user.invite_expires_at = _utcnow() + timedelta(hours=48)
+    db.session.add(user)
+    db.session.commit()
+    log('user_created', actor.id, detail=role)
+    response = {'id': user.id, 'email': user.email, 'role': user.role, 'active': True}
+    if invite_token:
+        response['invite_token'] = invite_token
+        response['invite_url'] = url_for('accept_invite', token=invite_token, _external=True)
+    return jsonify(response), 201
+
+
+def _target_user_or_error(user_id):
+    target = db.session.get(User, user_id)
+    if not target:
+        return None, _api_error('user not found', 404)
+    return target, None
+
+
+@app.post('/admin/users/<int:user_id>/disable')
+@require_permission('admin:users')
+def admin_disable_user(user_id):
+    actor = current_user()
+    target, error = _target_user_or_error(user_id)
+    if error:
+        return error
+    if target.id == actor.id:
+        return _api_error('cannot disable your own account', 400)
+    if not _can_manage_target(actor, target):
+        return _api_error('not permitted to manage this account', 403)
+    if target.role == 'owner' and _owner_count() <= 1:
+        return _api_error('cannot disable the last owner', 400)
+    target.active = False
+    target.session_version += 1
+    db.session.commit()
+    log('user_disabled', actor.id, detail=target.email)
+    return jsonify({'status': 'ok'})
+
+
+@app.post('/admin/users/<int:user_id>/enable')
+@require_permission('admin:users')
+def admin_enable_user(user_id):
+    actor = current_user()
+    target, error = _target_user_or_error(user_id)
+    if error:
+        return error
+    if not _can_manage_target(actor, target):
+        return _api_error('not permitted to manage this account', 403)
+    target.active = True
+    db.session.commit()
+    log('user_enabled', actor.id, detail=target.email)
+    return jsonify({'status': 'ok'})
+
+
+@app.post('/admin/users/<int:user_id>/role')
+@require_permission('admin:users')
+def admin_set_role(user_id):
+    actor = current_user()
+    target, error = _target_user_or_error(user_id)
+    if error:
+        return error
+    role = (_json_body().get('role') or '').strip().lower()
+    if not _can_manage_target(actor, target) or not _can_assign_role(actor, role):
+        return _api_error('role assignment not permitted', 403)
+    if target.role == 'owner' and role != 'owner' and _owner_count() <= 1:
+        return _api_error('cannot demote the last owner', 400)
+    target.role = role
+    target.session_version += 1
+    db.session.commit()
+    log('user_role_changed', actor.id, detail=role)
+    return jsonify({'status': 'ok', 'role': role})
+
+
+@app.post('/admin/users/<int:user_id>/reset-mfa')
+@require_permission('admin:users')
+def admin_reset_mfa(user_id):
+    actor = current_user()
+    target, error = _target_user_or_error(user_id)
+    if error:
+        return error
+    if not _can_manage_target(actor, target):
+        return _api_error('not permitted to manage this account', 403)
+    target.totp_secret = None
+    target.totp_enabled = False
+    RecoveryCode.query.filter_by(user_id=target.id).delete()
+    target.session_version += 1
+    db.session.commit()
+    log('mfa_reset_admin', actor.id, detail=target.email)
+    return jsonify({'status': 'ok', 're_enroll': True})
+
+
+@app.post('/admin/users/<int:user_id>/revoke-sessions')
+@require_permission('admin:users')
+def admin_revoke_sessions(user_id):
+    actor = current_user()
+    target, error = _target_user_or_error(user_id)
+    if error:
+        return error
+    if not _can_manage_target(actor, target):
+        return _api_error('not permitted to manage this account', 403)
+    target.session_version += 1
+    db.session.commit()
+    log('sessions_revoked_admin', actor.id, detail=target.email)
+    return jsonify({'status': 'ok'})
+
+
+@app.post('/admin/users/<int:user_id>/reset-password')
+@require_permission('admin:users')
+def admin_reset_password(user_id):
+    actor = current_user()
+    target, error = _target_user_or_error(user_id)
+    if error:
+        return error
+    if not _can_manage_target(actor, target):
+        return _api_error('not permitted to manage this account', 403)
+    temporary_password = secrets.token_urlsafe(18)
+    target.password_hash = ph.hash(temporary_password)
+    target.session_version += 1
+    db.session.commit()
+    log('password_reset_admin', actor.id, detail=target.email)
+    return jsonify({'status': 'ok', 'temporary_password': temporary_password})
+
+
+@app.get('/admin/audit')
+@require_permission('audit:read')
+def admin_audit():
+    limit = min(max(request.args.get('limit', 100, type=int), 1), 500)
+    rows = Audit.query.order_by(Audit.id.desc()).limit(limit).all()
+    return jsonify({'events': [
+        {'id': a.id, 'event': a.event, 'user_id': a.user_id, 'ip': a.ip,
+         'correlation_id': a.correlation_id, 'detail': a.detail,
+         'timestamp': _as_utc(a.timestamp).isoformat() if a.timestamp else None}
+        for a in rows
+    ]})
+
+
+# --- invitation acceptance --------------------------------------------------------
+
+@app.route('/accept-invite/<token>', methods=['GET', 'POST'])
+@limiter.limit('10 per minute')
+def accept_invite(token):
+    token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
+    user = db.session.query(User).filter_by(invite_token_hash=token_hash, active=True).first()
+    if not user or not user.invite_expires_at or _as_utc(user.invite_expires_at) < _utcnow():
+        abort(404)
+    if request.method == 'POST':
+        password = request.form.get('password', '')
+        confirm = request.form.get('confirm_password', '')
+        if len(password) < 12:
+            flash('Password must be at least 12 characters')
+        elif password != confirm:
+            flash('Passwords do not match')
+        else:
+            user.password_hash = ph.hash(password)
+            user.invite_token_hash = None
+            user.invite_expires_at = None
+            db.session.commit()
+            log('invite_accepted', user.id)
+            flash('Password set. Sign in to enroll your authenticator.')
+            return redirect(url_for('login'))
+    return render_template('auth.html', title='Accept invitation', action='accept')
+
+
+# --- CLI --------------------------------------------------------------------------
+
 @app.cli.command('create-user')
 def create_user():
     import getpass
     email = input('Email: ').strip().lower()
-    role = input('Role [operator/admin/auditor]: ').strip().lower() or 'operator'
-    if role not in ('operator', 'admin', 'auditor'):
+    role = input('Role [owner/admin/operator/auditor]: ').strip().lower() or 'operator'
+    if role not in VALID_ROLES:
         raise ValueError('Invalid role')
     password = getpass.getpass('Password (minimum 12 characters): ')
     if len(password) < 12:
         raise ValueError('Password too short')
+    if db.session.query(User).filter_by(email=email).first():
+        raise ValueError('User already exists')
     user = User(email=email, password_hash=ph.hash(password), role=role)
     db.session.add(user)
     db.session.commit()
     print('User created. TOTP enrollment required on first login.')
 
+
 @app.cli.command('bind-oidc')
 def bind_oidc():
     email = input('Existing user email: ').strip().lower()
+    provider_issuer = input('Provider issuer URL: ').strip() or issuer
     sub = input('Verified provider subject (sub): ').strip()
+    if not provider_issuer or not sub:
+        raise ValueError('Issuer and subject are required')
+    if issuer and provider_issuer.rstrip('/') != issuer.rstrip('/'):
+        raise ValueError('Issuer does not match OIDC_ISSUER configuration')
     user = db.session.query(User).filter_by(email=email).first()
-    if not user or not sub:
-        raise ValueError('User not found or subject empty')
+    if not user:
+        raise ValueError('User not found')
+    conflict = db.session.query(User).filter(User.oidc_subject == sub, User.id != user.id).first()
+    if conflict:
+        raise ValueError('Subject already bound to another account')
+    user.oidc_issuer = provider_issuer.rstrip('/')
     user.oidc_subject = sub
     db.session.commit()
-    print('OIDC subject linked.')
+    print('OIDC issuer+subject pair linked.')

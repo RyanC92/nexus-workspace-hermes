@@ -4,7 +4,7 @@
 
 ## Local start
 
-1. Copy `.env.example` to `.env`; generate unique random values for `NEXUS_SECRET_KEY` and `POSTGRES_PASSWORD`.
+1. Copy `.env.example` to `.env`; generate unique random values for `NEXUS_SECRET_KEY`, `NEXUS_TOTP_KEY` (Fernet key) and `POSTGRES_PASSWORD`.
 2. For loopback-only HTTP development set `NEXUS_SECURE_COOKIES=0`. **Never use this in production.**
 3. Run `docker compose up --build -d`. The container entrypoint applies Alembic migrations before gunicorn starts.
 4. Run `docker compose exec -it nexus flask --app app.main create-user` and enter email, role and a strong password.
@@ -23,7 +23,7 @@ The Docker app is bound to localhost by default; put a properly configured TLS r
 
 ## OIDC (development integration)
 
-Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and configure the provider callback URL `https://YOUR_HOST/oidc/callback`. An admin must create the local user and bind the **verified provider `sub`** with `docker compose exec -it nexus flask --app app.main bind-oidc`. OIDC users also perform NEXUS TOTP. No JIT provisioning, group claims, SCIM or automatic account linking is enabled.
+Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and configure the provider callback URL `https://YOUR_HOST/oidc/callback`. An admin must create the local user and bind the **verified issuer + subject pair** with `docker compose exec -it nexus flask --app app.main bind-oidc`. Login matches both values; the subject alone is never trusted. OIDC users also perform NEXUS TOTP. No JIT provisioning, group claims, SCIM or automatic account linking (including by email) is enabled.
 
 ## Guacamole RDP
 
@@ -33,9 +33,10 @@ The `guacamole/` directory contains the prior gateway setup notes and compose co
 
 - No device or connection persistence, server-side per-device RBAC, real protocol sessions, or centralized audit viewer; the dashboard is still a mockup.
 - No backup codes, password reset, account administration UI, account recovery, email verification, or session revocation dashboard.
-- TOTP seed is stored in plaintext in PostgreSQL; encrypt it with a separately managed key before production.
+- TOTP seeds are encrypted at rest with `NEXUS_TOTP_KEY` (Fernet envelope encryption). Rotate keys by prepending the new key to the comma-separated value; old keys remain valid for decryption. Recovery codes are hashed, single-use and shown once.
+- Existing plaintext TOTP seeds are cleared by migration `0002_authz_lifecycle`, so affected users must re-enroll.
 - In-memory rate-limit storage is per-process and unsuitable for multiple replicas; use Redis or an equivalent shared store.
-- Cookie session invalidation across devices and full account lockout policy are not implemented.
+- Session revocation uses a per-user version counter (sign out everywhere, admin revoke, password/MFA resets). Account lockout and rate limiting with shared storage remain P0 follow-ups.
 - Authenticated OIDC users are matched only to pre-bound subjects under the single configured issuer. Validate provider MFA claims and account lifecycle requirements before enterprise use.
 - Legacy mockup uses localStorage for Guacamole URLs and ID mappings; these are not secrets, but production mappings must be server-managed and authorized.
 - CSP currently permits inline script/styles to preserve the original mockup; migrate to external assets and strict nonce/hash CSP.

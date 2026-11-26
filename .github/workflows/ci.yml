@@ -45,6 +45,7 @@ jobs:
       - name: Pytest
         env:
           NEXUS_SECRET_KEY: ci-only-not-a-real-secret
+          NEXUS_TOTP_KEY: dhF4s-708CUD3US2Hs8aN2VSJzDkRJQOF6Epx9GLkNc=
           NEXUS_SECURE_COOKIES: "0"
           DATABASE_URL: sqlite:////tmp/nexus-ci.sqlite
         run: pytest -q
@@ -82,6 +83,7 @@ jobs:
         run: |
           docker run -d --name nexus-ci -p 18080:8080 \
             -e NEXUS_SECRET_KEY=ci-only-not-a-real-secret \
+            -e NEXUS_TOTP_KEY=dhF4s-708CUD3US2Hs8aN2VSJzDkRJQOF6Epx9GLkNc= \
             -e NEXUS_SECURE_COOKIES=0 \
             -e DATABASE_URL=sqlite:////tmp/nexus-ci.sqlite \
             nexus-workspace:ci

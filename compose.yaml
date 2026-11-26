@@ -7,6 +7,7 @@ services:
     environment:
       NEXUS_ENV: production
       NEXUS_SECRET_KEY: ${NEXUS_SECRET_KEY:?Generate a persistent secret}
+      NEXUS_TOTP_KEY: ${NEXUS_TOTP_KEY:?Generate a persistent Fernet key}
       NEXUS_SECURE_COOKIES: ${NEXUS_SECURE_COOKIES:-1}
       DATABASE_URL: postgresql+psycopg://nexus:${POSTGRES_PASSWORD:?Set database password}@db:5432/nexus
       OIDC_ISSUER: ${OIDC_ISSUER:-}
