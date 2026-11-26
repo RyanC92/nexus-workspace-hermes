@@ -1,1 +1,1114 @@
-const DEMO_DEVICES=[{id:'demo-1',name:'prod-app-01',ip:'10.10.10.21',protocol:'SSH',os:'Linux',online:true,favorite:true,tags:['linux','prod']},{id:'demo-2',name:'win-office-01',ip:'10.10.20.15',protocol:'RDP',os:'Windows',online:true,favorite:true,tags:['office']},{id:'demo-3',name:'esxi-01',ip:'10.10.30.10',protocol:'SSH',os:'VMware',online:true,favorite:true,tags:['infra']},{id:'demo-4',name:'nas-01',ip:'10.10.40.5',protocol:'VNC',os:'NAS',online:true,favorite:true,tags:['storage']},{id:'demo-5',name:'support-laptop',ip:'RD-903-188',protocol:'RustDesk',os:'Windows',online:true,favorite:false,tags:['support']},{id:'demo-6',name:'lab-vnc-01',ip:'10.10.50.18',protocol:'VNC',os:'Linux',online:false,favorite:false,tags:['lab']}];let sessions=[{name:'win-office-01',ip:'10.10.20.15',protocol:'RDP',latency:18,duration:'24m'},{name:'prod-app-01',ip:'10.10.10.21',protocol:'SSH',latency:9,duration:'1h 12m'},{name:'esxi-01',ip:'10.10.30.10',protocol:'SSH',latency:14,duration:'32m'},{name:'nas-01',ip:'10.10.40.5',protocol:'VNC',latency:12,duration:'8m'},{name:'support-laptop',ip:'RD-903-188',protocol:'RustDesk',latency:32,duration:'6m'},{name:'lab-vnc-01',ip:'10.10.50.18',protocol:'VNC',latency:41,duration:'19m'},{name:'office-gateway',ip:'10.10.20.1',protocol:'RDP',latency:22,duration:'11m'},{name:'dev-linux-02',ip:'10.10.10.32',protocol:'SSH',latency:11,duration:'3m'}];let events=[['✓','Device online','prod-app-01 is back online.','2m ago'],['▣','Session started','RDP session to win-office-01.','6m ago'],['ⓘ','Update available','3 devices have pending updates.','12m ago'],['⚠','High CPU usage','esxi-01 at 92% for 5+ min.','18m ago'],['✓','Backup completed','nas-01 (12.4 GB, 4m 22s).','34m ago'],['▣','Remote support session','RustDesk session (user: jsmith).','41m ago']];let devices=[],demoMode=false;let protocol='SSH',current='Overview',selectedSession=0,favorites=new Set();const PROTOCOL_SLUGS={SSH:'ssh',RDP:'rdp',VNC:'vnc',RustDesk:'rustdesk'};const PROTOCOL_LABELS={ssh:'SSH',rdp:'RDP',vnc:'VNC',rustdesk:'RustDesk'};const csrfToken=document.querySelector('meta[name="csrf-token"]')?.content||'';async function api(url,options={}){const headers={...options.headers,Accept:'application/json','X-CSRFToken':csrfToken};if(options.body&&!headers['Content-Type'])headers['Content-Type']='application/json';const response=await fetch(url,{credentials:'same-origin',...options,headers});let body=null;if(response.status!==204){try{body=await response.json()}catch{body=null}}if(!response.ok){const error=new Error((body&&body.error)||'Request failed ('+response.status+')');error.status=response.status;error.body=body;throw error}return body}function toUi(d){const seen=d.last_seen?Date.parse(d.last_seen):NaN;return{id:d.id,name:d.name,ip:d.host||'—',protocol:PROTOCOL_LABELS[d.protocol]||String(d.protocol||'').toUpperCase(),os:(d.tags||[]).join(', '),online:Number.isFinite(seen)&&Date.now()-seen<300000,favorite:!!d.favorite,tags:d.tags||[]}}function applyDevices(list){devices=list;favorites=new Set(devices.filter(d=>d.favorite).map(d=>d.id))}async function loadDevices(q=''){try{const data=await api('/api/devices'+(q?'?q='+encodeURIComponent(q):''));applyDevices(data.devices.map(toUi));demoMode=false;if(!devices.length&&!q){demoMode=true;applyDevices(DEMO_DEVICES.map(d=>({...d,tags:[...(d.tags||[])]})));}}catch(err){toast('Could not load devices: '+err.message);return}renderNav();renderMetrics();renderBanner();renderSessions();if(current==='Devices')renderPage()}async function toggleFavorite(id){const d=devices.find(x=>x.id===id);if(!d)return;if(demoMode){d.favorite=!d.favorite;applyDevices(devices);renderNav();renderPage();toast('Demo favorite toggled');return}try{await api('/api/devices/'+id+'/favorite',{method:d.favorite?'DELETE':'POST'});d.favorite=!d.favorite;favorites=new Set(devices.filter(x=>x.favorite).map(x=>x.id));renderNav();renderPage();toast(d.favorite?'Added to favorites':'Removed from favorites')}catch(err){toast(err.message)}}async function saveDevice(p,host,name){const slug=PROTOCOL_SLUGS[p];if(!slug){toast('Unsupported protocol for saved devices');return false}if(!host){toast('Enter a hostname or IP address.');return false}try{const created=await api('/api/devices',{method:'POST',body:JSON.stringify({name:(name||'').trim()||host,protocol:slug,host:host.trim()})});await loadDevices($('#globalSearch').value.trim());toast('Device saved');return created}catch(err){toast(err.message);return false}}function renderMetrics(){const total=devices.length,online=devices.filter(d=>d.online).length;const set=(id,value)=>{const el=document.getElementById(id);if(el)el.textContent=String(value)};set('metricDevices',total);set('metricOnline',online);set('metricOnlinePct',total?Math.round(online*100/total)+'%':'—');set('legendOnline',online);set('legendOffline',total-online)}function renderBanner(){const el=document.getElementById('dataBanner');if(!el)return;el.hidden=false;el.textContent=demoMode?'Demo data — no devices are stored yet. Create a connection to add real inventory. Sessions, terminal and audit panels remain simulated.':'Device inventory is live from the Nexus database. Sessions, terminal and audit panels are simulated. RDP launches require server-side authorization before the Guacamole gateway opens.'}const navItems=[['◈','Overview'],['▣','Devices'],['▱','Sessions'],['♧','Remote Support'],['⌁','Terminal'],['▱','Files (SFTP)'],['ϟ','Automations'],['▤','Audit Logs'],['⚙','Settings']];const $=s=>document.querySelector(s);const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>el.classList.remove('show'),3200)}function renderNav(){$('#nav').innerHTML=navItems.map(([i,n])=>`<button class="${current===n?'active':''}" data-nav="${n}">${i} &nbsp; ${n}</button>`).join('');$('#favorites').innerHTML=devices.filter(d=>favorites.has(d.id)).map(d=>`<button class="fav" data-device="${esc(d.id)}"><span>${esc(d.name)}<span class="sub">${esc(d.protocol)} · ${esc(d.ip)}</span></span><span class="dot"></span></button>`).join('')}function renderQuick(){$('#quicktypes').innerHTML=['SSH','RDP','VNC','RustDesk'].map(p=>`<button class="btn ${protocol===p?'selected':''}" data-quick="${p}">${p}</button>`).join('')}function renderEvents(){$('#events').innerHTML=events.map(e=>`<div class="event"><span class="event-icon">${e[0]}</span><div><strong>${esc(e[1])}</strong><small>${esc(e[2])} · ${e[3]}</small></div></div>`).join('')}function renderSessions(){$('#activeCount').textContent=String(sessions.length).padStart(2,'0');$('#sessionCount').textContent=sessions.length;$('#sessionRows').innerHTML=sessions.slice(0,5).map((s,i)=>`<tr data-session="${i}" class="${selectedSession===i?'sel':''}"><td><strong>${esc(s.name)}</strong><br><span class="muted">${esc(s.ip)}</span></td><td><span class="pill">${esc(s.protocol)}</span></td><td><span class="dot"></span>${s.latency} ms</td><td>${s.duration}</td><td>···</td></tr>`).join('');const s=sessions[selectedSession];$('#previewTitle').textContent=s?`▱ Session: ${s.name} (${s.protocol})`:'No active session'}let modalDeviceId=null;function openModal(p='SSH',host='',name='',deviceId=null){modalDeviceId=deviceId;$('#modalProtocol').value=p;$('#modalHost').value=host;$('#modalName').value=name;$('#modalback').classList.add('open');$('#modalHost').focus()}function closeModal(){$('#modalback').classList.remove('open')}async function rdpLaunch(deviceId){if(!deviceId){toast('Save the RDP device first, then connect.');return false}try{const data=await api('/api/devices/'+deviceId+'/rdp-launch',{method:'POST'});const popup=window.open(data.launch_url,'_blank','noopener,noreferrer');if(!popup)toast('Allow pop-ups to open the authorized RDP session.');else toast('Opening authorized RDP session…');return true}catch(err){if(err.status===503&&err.body&&err.body.error==='guac_unconfigured')toast('RDP gateway is not configured on the server. Ask an administrator to set GUAC_API_URL.');else toast('RDP launch failed: '+err.message);return false}}function connect(p,host,name,deviceId){host=(host||'').trim();if(!host){toast('Enter a hostname, IP address, or device ID.');return false}if(p==='RDP'){return rdpLaunch(deviceId)}let s={name:name.trim()||devices.find(d=>d.ip===host)?.name||host,ip:host,protocol:p,latency:Math.floor(Math.random()*28)+9,duration:'0m'};sessions.unshift(s);selectedSession=0;events.unshift(['▣','Session started',`${p} demo session to ${s.name}.`,'just now']);renderSessions();renderEvents();if(current!=='Overview')navigate('Sessions');toast(`Demo ${p} session started: ${s.name}`);return true}function navigate(n){current=n;$('#crumb').textContent=n;$('#overview').classList.toggle('active',n==='Overview');$('#other').classList.toggle('active',n!=='Overview');renderNav();if(n!=='Overview')renderPage()}function renderPage(){const n=current;$('#pageTitle').textContent=n;$('#pageDesc').textContent=({'Devices':'Browse and manage saved endpoints.','Sessions':'Inspect and close simulated remote sessions.','Remote Support':'Launch assisted access using RustDesk or browser sessions.','Terminal':'Open a simulated shell session.','Files (SFTP)':'Browse sample remote files.','Automations':'Prototype scheduled infrastructure tasks.','Audit Logs':'Review simulated workspace activity.','Settings':'Customize demo workspace preferences.'})[n];let html='';if(n==='Devices'){const shown=devices.filter(d=>[d.name,d.ip,d.protocol,d.os].join(' ').toLowerCase().includes($('#globalSearch').value.toLowerCase()));html=`<div class="devicegrid">${shown.map(d=>`<article class="panel device-card"><div class="flex"><h3>${esc(d.name)}</h3><span class="${d.online?'status':'muted'}">● ${d.online?'Seen recently':'No heartbeat'}</span></div><p class="muted">${esc(d.os||'untagged')} · ${esc(d.ip)} · ${esc(d.protocol)}</p><div class="flex"><button class="btn primary" data-connect-device="${esc(d.id)}">Connect</button><button class="btn" data-favorite="${esc(d.id)}">${favorites.has(d.id)?'★':'☆'} Favorite</button></div></article>`).join('')||'<div class="panel"><p class="muted">No devices match this search.</p></div>'}</div>`}else if(n==='Sessions'){html=`<div class="panel"><div class="tablewrap"><table><thead><tr><th>Target</th><th>Protocol</th><th>Latency</th><th>Duration</th><th>Action</th></tr></thead><tbody>${sessions.map((s,i)=>`<tr><td>${esc(s.name)}<br><span class="muted">${esc(s.ip)}</span></td><td>${esc(s.protocol)}</td><td>${s.latency} ms</td><td>${s.duration}</td><td><button class="btn" data-close-session="${i}">Disconnect</button></td></tr>`).join('')}</tbody></table></div></div>`}else if(n==='Remote Support'){html=`<div class="panel"><h3>Assisted remote access</h3><p class="muted">Start a RustDesk support session or launch an authorized RDP device.</p><div class="actions"><button class="btn primary" data-proto="RustDesk">⇄ RustDesk session</button><button class="btn" data-nav="Devices">▦ RDP devices</button></div></div>`}else if(n==='Terminal'){html=`<div class="panel"><h3>Terminal workspace</h3><p class="muted">Use the terminal panel on Overview for simulated commands.</p><button class="btn primary" data-nav="Overview">Open workspace terminal</button></div>`}else if(n==='Files (SFTP)'){html=`<div class="panel"><h3>Remote files (sample)</h3>${['📁 backups/','📁 configs/','📁 logs/','📄 readme.txt','📄 inventory.csv'].map(f=>`<div class="file-row"><span>${f}</span><button class="btn" data-file="${esc(f)}">Open</button></div>`).join('')}<p class="note">File browsing is sample-only.</p></div>`}else if(n==='Automations'){html=`<div class="panel"><h3>Suggested automations</h3>${['Daily fleet health report','Alert when device is offline','Weekly connection audit'].map(a=>`<div class="file-row"><span>${a}</span><button class="btn" data-automation="${a}">Enable demo</button></div>`).join('')}</div>`}else if(n==='Audit Logs'){html=`<div class="panel">${events.map(e=>`<div class="event"><span class="event-icon">${e[0]}</span><div><strong>${esc(e[1])}</strong><small>${esc(e[2])} · ${e[3]}</small></div></div>`).join('')}</div>`}else if(n==='Settings'){html=`<div class="panel"><h3>Workspace preferences</h3><label class="label">Default connection protocol</label><select class="field" id="settingProto">${['SSH','RDP','VNC','RustDesk'].map(p=>`<option ${protocol===p?'selected':''}>${p}</option>`).join('')}</select><button class="btn primary" data-save-settings="1">Save preferences</button><div class="gateway"><h3>Native RDP gateway (Apache Guacamole)</h3><p class="muted">NEXUS authorizes each RDP launch server-side before contacting Guacamole. No gateway URL, connection mapping or credential is stored in this browser.</p><p class="note">An administrator configures GUAC_API_URL, GUAC_ADMIN_USER, GUAC_ADMIN_PASS and GUAC_TOKEN_TTL on the NEXUS server. Connection IDs are server-managed per device.</p></div><p class="note">Other demo settings apply to this browser session.</p></div>`}$('#pageBody').innerHTML=html}function runCommand(value){const term=$('#terminalOutput');const input=$('#terminalInput');const line=document.createElement('div');line.textContent='$ '+value;term.insertBefore(line,input.parentElement);const out=document.createElement('div');const cmd=value.trim().toLowerCase();out.textContent=cmd==='help'?'Available: help, whoami, hostname, uptime, ls, clear':cmd==='whoami'?'demo-admin':cmd==='hostname'?'workspace-demo':cmd==='uptime'?'up 12 days, 4:32, load average: 0.12, 0.08, 0.05':cmd==='ls'?'backups  configs  logs  readme.txt':cmd==='clear'?'':`Demo shell: command "${value}" not implemented.`;if(cmd==='clear'){[...term.children].filter(c=>c.tagName==='DIV').forEach(c=>c.remove())}else term.insertBefore(out,input.parentElement);input.value='';term.scrollTop=term.scrollHeight}document.addEventListener('click',e=>{const b=e.target.closest('button,[data-session]');if(!b)return;if(b.dataset.nav)navigate(b.dataset.nav);else if(b.dataset.action==='new')openModal();else if(b.dataset.proto)openModal(b.dataset.proto);else if(b.dataset.quick){protocol=b.dataset.quick;renderQuick()}else if(b.dataset.session!==undefined){selectedSession=Number(b.dataset.session);renderSessions()}else if(b.dataset.device){const d=devices.find(x=>String(x.id)===b.dataset.device);if(d)openModal(d.protocol,d.ip,d.name,d.id)}else if(b.dataset.connectDevice){const d=devices.find(x=>String(x.id)===b.dataset.connectDevice);if(d)openModal(d.protocol,d.ip,d.name,d.id)}else if(b.dataset.favorite){const id=b.dataset.favorite.startsWith('demo-')?b.dataset.favorite:Number(b.dataset.favorite);toggleFavorite(id)}else if(b.dataset.closeSession!==undefined){sessions.splice(Number(b.dataset.closeSession),1);selectedSession=0;renderSessions();renderPage();toast('Demo session disconnected')}else if(b.dataset.file)toast(`Preview only: ${b.dataset.file}`);else if(b.dataset.automation)toast(`Demo automation enabled: ${b.dataset.automation}`);else if(b.dataset.saveSettings){protocol=$('#settingProto').value;renderQuick();toast('Demo preferences saved')}else if(b.dataset.tab){document.querySelectorAll('#previewTabs button').forEach(x=>x.classList.toggle('active',x===b));$('#previewNote').textContent={Desktop:'Illustrative remote desktop; no real remote stream.',Terminal:'Try help, whoami, hostname, uptime, ls, or clear in the demo shell.',Files:'Use Files (SFTP) in the sidebar for sample file browsing.',Details:'Session details are simulated and updated on selection.'}[b.dataset.tab]}});$('#quickConnect').onclick=()=>connect(protocol,$('#host').value,'');$('#createConnection').onclick=async()=>{const p=$('#modalProtocol').value,host=$('#modalHost').value.trim(),name=$('#modalName').value;if(modalDeviceId!==null){const id=modalDeviceId;closeModal();if(p==='RDP')await rdpLaunch(id);else connect(p,host,name,id);return}const created=await saveDevice(p,host,name);if(created){closeModal();if(p==='RDP')await rdpLaunch(created.id);else connect(p,host,name,created.id)}};$('#closeModal').onclick=closeModal;$('#cancelModal').onclick=closeModal;$('#modalback').onclick=e=>{if(e.target.id==='modalback')closeModal()};$('#terminalInput').addEventListener('keydown',e=>{if(e.key==='Enter')runCommand(e.target.value)});let searchTimer;$('#globalSearch').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>{if($('#globalSearch').value&&current!=='Devices')navigate('Devices');loadDevices($('#globalSearch').value.trim())},200)});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();if(e.key==='/'&&document.activeElement.tagName!=='INPUT'){e.preventDefault();$('#globalSearch').focus()}});$('#range').onchange=()=>toast(`Chart range selected: ${$('#range').value} (illustrative data)`);$('#addFav').onclick=()=>navigate('Devices');renderNav();renderQuick();renderEvents();renderSessions();renderMetrics();renderBanner();loadDevices();
+'use strict';
+
+/* NEXUS workspace client.
+ *
+ * Every view is bound to an authorized server endpoint:
+ *   /api/devices  inventory visible to the signed-in user
+ *   /api/sessions authorized RemoteSession rows
+ *   /api/audit    paginated audit feed (own rows, or all for audit:read)
+ *   /api/me       role and permissions for scope labels
+ *
+ * Terminal and SFTP transports are P2. The client states that explicitly and
+ * never renders simulated shell output or sample files.
+ */
+
+const STATE = {
+  devices: [],
+  sessions: [],
+  audit: [],
+  auditHasMore: false,
+  auditLimit: 50,
+  me: null,
+  view: 'overview',
+  protocol: 'ssh',
+  selectedSessionId: null,
+  launchLinks: new Map(),
+  lastFocus: null,
+  searchTimer: null,
+};
+
+const PROTOCOLS = ['ssh', 'rdp', 'vnc', 'rustdesk'];
+const PROTOCOL_LABELS = { ssh: 'SSH', rdp: 'RDP', vnc: 'VNC', rustdesk: 'RustDesk' };
+const RECENT_MS = 5 * 60 * 1000;
+
+const NAV_ITEMS = [
+  { id: 'overview', icon: '◈', label: 'Overview' },
+  { id: 'devices', icon: '▣', label: 'Devices' },
+  { id: 'sessions', icon: '▱', label: 'Sessions' },
+  { id: 'support', icon: '⇄', label: 'Remote Support' },
+  { id: 'terminal', icon: '⌁', label: 'Terminal' },
+  { id: 'files', icon: '▱', label: 'Files (SFTP)' },
+  { id: 'automations', icon: 'ϟ', label: 'Automations' },
+  { id: 'audit', icon: '▤', label: 'Audit Logs' },
+  { id: 'settings', icon: '⚙', label: 'Settings' },
+];
+
+const PAGE_COPY = {
+  devices: 'Browse the device inventory visible to your role.',
+  sessions: 'Inspect server-authorized remote sessions and close them.',
+  support: 'Authorize assisted access. RustDesk stays in the native client.',
+  terminal: 'SSH authorization is real; the terminal transport is pending (P2).',
+  files: 'SFTP file browsing is unavailable until the broker lands.',
+  automations: 'Automations are not implemented in this Day 1 prototype.',
+  audit: 'Audit events written by the NEXUS server, newest first.',
+  settings: 'Account, transport policy and gateway status.',
+};
+
+const EVENT_LABELS = {
+  login_success: 'Signed in',
+  login_recovery: 'Signed in with a recovery code',
+  login_failed: 'Sign-in failed',
+  logout: 'Signed out',
+  password_valid: 'Password verified',
+  password_failed: 'Password rejected',
+  password_changed: 'Password changed',
+  mfa_reset: 'MFA reset',
+  device_created: 'Device added',
+  device_updated: 'Device updated',
+  device_deleted: 'Device deleted',
+  device_host_rejected: 'Device host rejected',
+  session_start: 'Session authorized',
+  session_end: 'Session closed',
+  session_expired: 'Session expired',
+  rustdesk_launch: 'RustDesk link issued',
+  rdp_launch_failed: 'RDP launch failed',
+  rdp_launch_rejected: 'RDP launch rejected',
+  ssh_launch_rejected: 'SSH launch rejected',
+};
+
+const $ = (selector) => document.querySelector(selector);
+
+function esc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[character]));
+}
+
+function isTyping(element) {
+  if (!element) return false;
+  const tag = element.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || element.isContentEditable;
+}
+
+async function api(url, options = {}) {
+  const headers = Object.assign({ Accept: 'application/json' }, options.headers || {});
+  if (options.body !== undefined && options.body !== null && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const meta = document.querySelector('meta[name="csrf-token"]');
+  if (meta) headers['X-CSRFToken'] = meta.content;
+
+  let response;
+  try {
+    response = await fetch(url, Object.assign({ credentials: 'same-origin' }, options, { headers }));
+  } catch (cause) {
+    const error = new Error('The server could not be reached.');
+    error.status = 0;
+    error.body = null;
+    throw error;
+  }
+
+  let body = null;
+  if (response.status !== 204) {
+    try {
+      body = await response.json();
+    } catch (cause) {
+      body = null;
+    }
+  }
+  if (!response.ok) {
+    const error = new Error((body && (body.detail || body.error)) || ('Request failed (' + response.status + ')'));
+    error.status = response.status;
+    error.body = body;
+    throw error;
+  }
+  return body;
+}
+
+function errorMessage(error, fallback) {
+  const body = error && error.body ? error.body : {};
+  const detail = body.detail || '';
+  switch (error ? error.status : 0) {
+    case 0:
+      return 'Network error. The NEXUS server could not be reached.';
+    case 401:
+      return 'Your session expired. Sign in again from the login page.';
+    case 403:
+      return 'Access denied. ' + (detail || 'Your role cannot perform this action on this device.');
+    case 404:
+      return detail || 'The device or session no longer exists.';
+    case 409:
+      return detail || 'The device is missing a server-managed gateway connection.';
+    case 410:
+      return 'Session ended. ' + (detail || 'This authorization is closed or expired; launch it again.');
+    case 502:
+      return detail || 'The remote gateway could not validate the session.';
+    case 503:
+      return (detail || 'The remote gateway is not configured.') + (body.instructions ? ' ' + body.instructions : '');
+    default:
+      return detail || body.error || (error && error.message) || fallback || 'Request failed.';
+  }
+}
+
+function showError(message) {
+  const banner = $('#errorBanner');
+  if (!banner) return;
+  banner.textContent = message;
+  banner.hidden = false;
+}
+
+function clearError() {
+  const banner = $('#errorBanner');
+  if (!banner) return;
+  banner.hidden = true;
+  banner.textContent = '';
+}
+
+function toast(message) {
+  const element = $('#toast');
+  if (!element) return;
+  element.textContent = message;
+  element.classList.add('show');
+  window.clearTimeout(window.nexusToastTimer);
+  window.nexusToastTimer = window.setTimeout(() => element.classList.remove('show'), 3200);
+}
+
+function showLaunchResult({ title, message, link, linkLabel, note }) {
+  const banner = $('#launchResult');
+  if (!banner) return;
+  banner.hidden = false;
+  banner.textContent = '';
+
+  const heading = document.createElement('strong');
+  heading.textContent = title;
+  banner.appendChild(heading);
+
+  const paragraph = document.createElement('p');
+  paragraph.textContent = message;
+  banner.appendChild(paragraph);
+
+  if (note) {
+    const detail = document.createElement('p');
+    detail.className = 'muted small';
+    detail.textContent = note;
+    banner.appendChild(detail);
+  }
+
+  if (link && linkLabel) {
+    const anchor = document.createElement('a');
+    anchor.className = 'btn primary';
+    anchor.href = link;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.textContent = linkLabel;
+    banner.appendChild(anchor);
+  }
+}
+
+function safeSameOriginPath(value) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return null;
+  if (/[\s\u0000-\u001f]/.test(value)) return null;
+  return value;
+}
+
+function safeRustdeskUrl(value) {
+  if (typeof value !== 'string' || !value.startsWith('rustdesk://')) return null;
+  if (/[\s\u0000-\u001f]/.test(value)) return null;
+  return value;
+}
+
+function parseDate(value) {
+  const time = value ? Date.parse(value) : NaN;
+  return Number.isFinite(time) ? time : null;
+}
+
+function isSeenRecently(device) {
+  const seen = parseDate(device.last_seen);
+  return seen !== null && Date.now() - seen <= RECENT_MS;
+}
+
+function formatRelative(value) {
+  const time = parseDate(value);
+  if (time === null) return 'no timestamp';
+  const seconds = Math.max(0, Math.floor((Date.now() - time) / 1000));
+  if (seconds < 45) return 'just now';
+  if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago';
+  if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago';
+  return Math.floor(seconds / 86400) + 'd ago';
+}
+
+function formatAbsolute(value) {
+  const time = parseDate(value);
+  return time === null ? '—' : new Date(time).toLocaleString();
+}
+
+function formatDuration(startValue, endValue) {
+  const start = parseDate(startValue);
+  if (start === null) return '—';
+  const end = endValue ? parseDate(endValue) : Date.now();
+  if (end === null) return '—';
+  const minutes = Math.max(0, Math.floor((end - start) / 60000));
+  if (minutes < 60) return minutes + 'm';
+  const hours = Math.floor(minutes / 60);
+  return hours + 'h ' + (minutes % 60) + 'm';
+}
+
+function protocolLabel(protocol) {
+  return PROTOCOL_LABELS[protocol] || String(protocol || 'unknown').toUpperCase();
+}
+
+function eventLabel(event) {
+  return EVENT_LABELS[event] || String(event || 'event').replace(/_/g, ' ');
+}
+
+function eventIcon(event) {
+  const name = String(event || '');
+  if (/failed|rejected|denied|invalid/.test(name)) return '⚠';
+  if (name.indexOf('session_') === 0) return '▣';
+  if (name.indexOf('device_') === 0) return '▤';
+  if (name.indexOf('login') === 0 || name === 'logout' || name === 'password_valid') return '✓';
+  return 'ⓘ';
+}
+
+function deviceName(deviceId) {
+  const device = STATE.devices.find((item) => String(item.id) === String(deviceId));
+  return device ? device.name : 'Device #' + deviceId;
+}
+
+function activeSessions() {
+  return STATE.sessions.filter((session) => session.status === 'active');
+}
+
+function currentSession() {
+  const active = activeSessions();
+  const selected = active.find((session) => session.id === STATE.selectedSessionId);
+  return selected || active[0] || null;
+}
+
+function auditScopeLabel() {
+  const me = STATE.me;
+  if (!me) return 'Latest audit events from the server.';
+  const permissions = Array.isArray(me.permissions) ? me.permissions : [];
+  const wide = me.role === 'owner' || me.role === 'admin' || me.role === 'auditor' || permissions.includes('audit:read') || permissions.includes('*');
+  return wide ? 'Showing all workspace audit events.' : 'Showing only your own audit events.';
+}
+
+/* --- data loading ---------------------------------------------------------- */
+
+async function loadDevices() {
+  const data = await api('/api/devices');
+  STATE.devices = Array.isArray(data && data.devices) ? data.devices : [];
+}
+
+async function loadSessions() {
+  const data = await api('/api/sessions');
+  STATE.sessions = Array.isArray(data && data.sessions) ? data.sessions : [];
+}
+
+async function loadAudit(reset) {
+  const offset = reset ? 0 : STATE.audit.length;
+  const data = await api('/api/audit?limit=' + STATE.auditLimit + '&offset=' + offset);
+  const events = Array.isArray(data && data.events) ? data.events : [];
+  if (reset) {
+    STATE.audit = events;
+  } else {
+    const seen = new Set(STATE.audit.map((event) => event.id));
+    STATE.audit = STATE.audit.concat(events.filter((event) => !seen.has(event.id)));
+  }
+  STATE.auditHasMore = Boolean(data && data.pagination && data.pagination.has_more);
+}
+
+async function loadMe() {
+  STATE.me = await api('/api/me');
+}
+
+async function refreshAll() {
+  const results = await Promise.allSettled([loadDevices(), loadSessions(), loadAudit(true), loadMe()]);
+  const failure = results.find((result) => result.status === 'rejected');
+  if (failure) showError(errorMessage(failure.reason, 'Some workspace data could not be loaded.'));
+  renderAll();
+}
+
+/* --- rendering ------------------------------------------------------------- */
+
+function renderAll() {
+  renderNav();
+  renderFavorites();
+  renderQuick();
+  renderMetrics();
+  renderEvents();
+  renderSessions();
+  renderSessionTabs();
+  if (STATE.view !== 'overview') renderPage();
+}
+
+function renderNav() {
+  const nav = $('#nav');
+  if (!nav) return;
+  nav.innerHTML = NAV_ITEMS.map((item) => {
+    const active = STATE.view === item.id;
+    const current = active ? ' aria-current="page"' : '';
+    return '<button type="button" class="' + (active ? 'active' : '') + '" data-nav="' + item.id + '"' + current + '>' +
+      '<span aria-hidden="true">' + item.icon + '</span> ' + esc(item.label) + '</button>';
+  }).join('');
+}
+
+function renderFavorites() {
+  const container = $('#favorites');
+  if (!container) return;
+  const favorites = STATE.devices.filter((device) => device.favorite);
+  if (!favorites.length) {
+    container.innerHTML = '<p class="muted small favorites-empty">No favorites yet.</p>';
+    return;
+  }
+  container.innerHTML = favorites.map((device) => (
+    '<button type="button" class="fav" data-device="' + device.id + '">' +
+      '<span>' + esc(device.name) + '<span class="sub">' + esc(protocolLabel(device.protocol)) + ' · ' + esc(device.host || 'no host') + '</span></span>' +
+      '<span class="dot" aria-hidden="true"></span>' +
+    '</button>'
+  )).join('');
+}
+
+function renderQuick() {
+  const container = $('#quicktypes');
+  if (!container) return;
+  container.innerHTML = PROTOCOLS.map((protocol) => {
+    const selected = STATE.protocol === protocol;
+    return '<button type="button" class="btn ' + (selected ? 'selected' : '') + '" data-quick="' + protocol + '" aria-pressed="' + selected + '">' + protocolLabel(protocol) + '</button>';
+  }).join('');
+}
+
+function renderMetrics() {
+  const total = STATE.devices.length;
+  const seen = STATE.devices.filter(isSeenRecently).length;
+  const stale = STATE.devices.filter((device) => parseDate(device.last_seen) !== null && !isSeenRecently(device)).length;
+  const never = total - seen - stale;
+  const active = activeSessions().length;
+
+  const set = (id, value) => {
+    const element = document.getElementById(id);
+    if (element) element.textContent = String(value);
+  };
+  set('metricDevices', total);
+  set('metricOnline', seen);
+  set('metricOnlinePct', total ? Math.round((seen * 100) / total) + '%' : '—');
+  set('activeCount', active);
+  set('metricAudit', STATE.audit.length);
+  set('fleetSeen', seen);
+  set('fleetStale', stale);
+  set('fleetNever', never);
+  set('sessionCount', active);
+}
+
+function renderEventList(container, events) {
+  if (!container) return;
+  if (!events.length) {
+    container.innerHTML = '<p class="muted small">No audit events yet.</p>';
+    return;
+  }
+  container.innerHTML = events.map((event) => {
+    const meta = [formatRelative(event.timestamp), event.event];
+    if (event.user_id) meta.push('user ' + event.user_id);
+    const detail = event.detail ? '<small>' + esc(event.detail) + '</small>' : '';
+    return '<div class="event">' +
+      '<span class="event-icon" aria-hidden="true">' + eventIcon(event.event) + '</span>' +
+      '<div><strong>' + esc(eventLabel(event.event)) + '</strong>' +
+      '<small>' + esc(meta.join(' · ')) + '</small>' + detail + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function renderEvents() {
+  renderEventList($('#events'), STATE.audit.slice(0, 6));
+  const scope = $('#eventScope');
+  if (scope) scope.textContent = auditScopeLabel();
+}
+
+function renderSessions() {
+  const body = $('#sessionRows');
+  if (!body) return;
+  const sessions = activeSessions();
+  if (!sessions.length) {
+    body.innerHTML = '<tr><td colspan="4" class="muted">No active sessions. Authorize a device to create one.</td></tr>';
+    return;
+  }
+  body.innerHTML = sessions.slice(0, 8).map((session) => (
+    '<tr>' +
+      '<td><strong>' + esc(deviceName(session.device_id)) + '</strong></td>' +
+      '<td><span class="pill">' + esc(protocolLabel(session.protocol)) + '</span></td>' +
+      '<td><span title="' + esc(formatAbsolute(session.started_at)) + '">' + esc(formatDuration(session.started_at)) + '</span></td>' +
+      '<td class="row-actions">' +
+        '<button type="button" class="btn small" data-open-session="' + session.id + '">View</button> ' +
+        '<button type="button" class="btn small danger" data-close-session="' + session.id + '">Close</button>' +
+      '</td>' +
+    '</tr>'
+  )).join('');
+}
+
+function renderSessionTabs() {
+  const container = $('#sessionTabs');
+  const panel = $('#sessionPanel');
+  if (!container) return;
+  const sessions = activeSessions();
+  const current = currentSession();
+  if (current) STATE.selectedSessionId = current.id;
+
+  if (!sessions.length) {
+    container.innerHTML = '<p class="muted small">No active sessions. Authorize a device from Quick connect or Devices.</p>';
+    if (panel) panel.removeAttribute('aria-labelledby');
+    renderSessionDetail(null);
+    return;
+  }
+
+  container.innerHTML = sessions.map((session) => {
+    const selected = current && current.id === session.id;
+    const label = deviceName(session.device_id);
+    return '<div class="session-tabwrap' + (selected ? ' active' : '') + '" role="presentation">' +
+      '<button type="button" class="session-tab' + (selected ? ' active' : '') + '" role="tab" id="session-tab-' + session.id + '"' +
+        ' data-session-tab="' + session.id + '" aria-selected="' + selected + '" aria-controls="sessionPanel" tabindex="' + (selected ? '0' : '-1') + '">' +
+        '<span class="dot" aria-hidden="true"></span>' +
+        '<span>' + esc(label) + '<span class="sub">' + esc(protocolLabel(session.protocol)) + '</span></span>' +
+      '</button>' +
+      '<button type="button" class="tab-close" data-close-session="' + session.id + '" aria-label="Close session for ' + esc(label) + '">✕</button>' +
+    '</div>';
+  }).join('');
+
+  if (panel) {
+    if (current) panel.setAttribute('aria-labelledby', 'session-tab-' + current.id);
+    else panel.removeAttribute('aria-labelledby');
+  }
+  renderSessionDetail(current);
+}
+
+function renderSessionDetail(session) {
+  const container = $('#sessionDetail');
+  if (!container) return;
+  if (!session) {
+    container.innerHTML = '<p class="muted">No active session selected. Authorized sessions appear as tabs above.</p>';
+    return;
+  }
+  const link = STATE.launchLinks.get(session.id);
+  const safeLink = safeSameOriginPath(link);
+  const linkHtml = safeLink
+    ? '<a class="btn primary" href="' + esc(safeLink) + '" target="_blank" rel="noopener noreferrer">Open authorized session</a>'
+    : '';
+  const transport = session.protocol === 'ssh'
+    ? '<p class="note"><strong>Transport pending (P2).</strong> The SSH authorization is live, but no shell is attached and no command output is simulated.</p>'
+    : '<p class="note"><strong>Gateway link is short-lived.</strong> If it already expired, launch the device again to mint a fresh authorization.</p>';
+
+  container.innerHTML =
+    '<div class="detail-head">' +
+      '<div><h4>' + esc(deviceName(session.device_id)) + '</h4>' +
+      '<span class="pill">' + esc(protocolLabel(session.protocol)) + '</span> ' +
+      '<span class="status">' + esc(session.status) + '</span></div>' +
+      '<button type="button" class="btn danger" data-close-session="' + session.id + '">Close session</button>' +
+    '</div>' +
+    '<dl class="detail-grid">' +
+      '<div><dt>Session</dt><dd>#' + session.id + '</dd></div>' +
+      '<div><dt>Device</dt><dd>' + esc(deviceName(session.device_id)) + '</dd></div>' +
+      '<div><dt>Started</dt><dd>' + esc(formatAbsolute(session.started_at)) + '</dd></div>' +
+      '<div><dt>Expires</dt><dd>' + esc(formatAbsolute(session.expires_at)) + '</dd></div>' +
+      '<div><dt>Active for</dt><dd>' + esc(formatDuration(session.started_at)) + '</dd></div>' +
+    '</dl>' +
+    linkHtml + transport;
+}
+
+/* --- pages ----------------------------------------------------------------- */
+
+function renderPage() {
+  const title = $('#pageTitle');
+  const description = $('#pageDesc');
+  const body = $('#pageBody');
+  if (!title || !description || !body) return;
+
+  const item = NAV_ITEMS.find((entry) => entry.id === STATE.view) || NAV_ITEMS[0];
+  title.textContent = item.label;
+  description.textContent = PAGE_COPY[STATE.view] || '';
+
+  if (STATE.view === 'devices') renderDevicesPage(body);
+  else if (STATE.view === 'sessions') renderSessionsPage(body);
+  else if (STATE.view === 'support') renderSupportPage(body);
+  else if (STATE.view === 'terminal') renderTerminalPage(body);
+  else if (STATE.view === 'files') renderFilesPage(body);
+  else if (STATE.view === 'automations') renderAutomationsPage(body);
+  else if (STATE.view === 'audit') renderAuditPage(body);
+  else if (STATE.view === 'settings') renderSettingsPage(body);
+}
+
+function renderDevicesPage(body) {
+  const query = ($('#globalSearch') ? $('#globalSearch').value : '').trim().toLowerCase();
+  const devices = STATE.devices.filter((device) => {
+    const haystack = [device.name, device.host, device.protocol, (device.tags || []).join(' ')].join(' ').toLowerCase();
+    return !query || haystack.includes(query);
+  });
+  if (!devices.length) {
+    body.innerHTML = '<div class="panel"><p class="muted">' + (query ? 'No devices match this search.' : 'No devices are stored yet. Create a connection to add real inventory.') + '</p></div>';
+    return;
+  }
+  body.innerHTML = '<div class="devicegrid">' + devices.map((device) => {
+    const seen = isSeenRecently(device);
+    const tags = (device.tags || []).map((tag) => '<span class="pill">' + esc(tag) + '</span>').join(' ');
+    return '<article class="panel device-card">' +
+      '<div class="flex"><h3>' + esc(device.name) + '</h3>' +
+        '<span class="' + (seen ? 'status' : 'muted') + '">● ' + (seen ? 'Seen recently' : 'No recent heartbeat') + '</span></div>' +
+      '<p class="muted small">' + esc(protocolLabel(device.protocol)) + ' · ' + esc(device.host || 'no host') + '</p>' +
+      '<p class="muted small">Last seen: ' + esc(formatRelative(device.last_seen)) + '</p>' +
+      '<div class="tagrow">' + (tags || '<span class="muted small">untagged</span>') + '</div>' +
+      '<div class="flex card-actions">' +
+        '<button type="button" class="btn primary" data-connect-device="' + device.id + '">Connect</button>' +
+        '<button type="button" class="btn" data-favorite="' + device.id + '" aria-pressed="' + Boolean(device.favorite) + '">' +
+          (device.favorite ? '★ Favorite' : '☆ Favorite') + '</button>' +
+      '</div>' +
+    '</article>';
+  }).join('') + '</div>';
+}
+
+function renderSessionsPage(body) {
+  if (!STATE.sessions.length) {
+    body.innerHTML = '<div class="panel"><p class="muted">No remote sessions exist yet. Authorize a device to create one.</p></div>';
+    return;
+  }
+  const rows = STATE.sessions.map((session) => {
+    const active = session.status === 'active';
+    return '<tr>' +
+      '<td><strong>' + esc(deviceName(session.device_id)) + '</strong><br><span class="muted small">#' + session.id + '</span></td>' +
+      '<td><span class="pill">' + esc(protocolLabel(session.protocol)) + '</span></td>' +
+      '<td><span class="' + (active ? 'status' : 'muted') + '">' + esc(session.status) + '</span></td>' +
+      '<td>' + esc(formatAbsolute(session.started_at)) + '</td>' +
+      '<td>' + esc(formatDuration(session.started_at, session.ended_at)) + '</td>' +
+      '<td class="row-actions">' +
+        (active
+          ? '<button type="button" class="btn small" data-open-session="' + session.id + '">View</button> ' +
+            '<button type="button" class="btn small danger" data-close-session="' + session.id + '">Close</button>'
+          : '<span class="muted small">ended</span>') +
+      '</td>' +
+    '</tr>';
+  }).join('');
+  body.innerHTML = '<div class="panel"><div class="tablewrap"><table>' +
+    '<caption class="sr-only">Remote sessions visible to your role</caption>' +
+    '<thead><tr><th scope="col">Target</th><th scope="col">Protocol</th><th scope="col">Status</th><th scope="col">Started</th><th scope="col">Duration</th><th scope="col">Action</th></tr></thead>' +
+    '<tbody>' + rows + '</tbody></table></div>' +
+    '<p class="note">Close sends DELETE /api/sessions/&lt;id&gt;/close. Closing is idempotent.</p></div>';
+}
+
+function renderSupportPage(body) {
+  const rustdesk = STATE.devices.filter((device) => device.protocol === 'rustdesk');
+  const desktops = STATE.devices.filter((device) => device.protocol === 'rdp' || device.protocol === 'vnc');
+  const list = (devices) => devices.length
+    ? devices.map((device) => '<div class="file-row"><span>' + esc(device.name) + ' <span class="muted small">' + esc(device.host || 'no host') + '</span></span>' +
+      '<button type="button" class="btn" data-connect-device="' + device.id + '">Authorize</button></div>').join('')
+    : '<p class="muted small">No matching devices.</p>';
+  body.innerHTML =
+    '<div class="panel"><h3>RustDesk support</h3>' +
+      '<p class="muted small">NEXUS returns a native client deep link. The stream is never proxied and no password is placed in the browser.</p>' +
+      list(rustdesk) + '</div>' +
+    '<div class="panel support-gap"><h3>RDP / VNC gateway</h3>' +
+      '<p class="muted small">Launch authorization is server-side. A configured Guacamole connection is required or the server returns 409/503.</p>' +
+      list(desktops) + '</div>';
+}
+
+function renderTerminalPage(body) {
+  const ssh = STATE.devices.filter((device) => device.protocol === 'ssh');
+  const list = ssh.length
+    ? ssh.map((device) => '<div class="file-row"><span>' + esc(device.name) + ' <span class="muted small">' + esc(device.host || 'no host') + '</span></span>' +
+      '<button type="button" class="btn" data-connect-device="' + device.id + '">Authorize SSH</button></div>').join('')
+    : '<p class="muted small">No SSH devices.</p>';
+  body.innerHTML =
+    '<div class="panel"><h3>Terminal</h3>' +
+      '<p class="banner info">Transport pending (P2). SSH authorization and session lifecycle are real, but no shell is attached and no command output is simulated.</p>' +
+      '<h4>SSH devices</h4>' + list +
+      '<p class="note">The attach endpoint /ssh/&lt;id&gt; returns 501 until the broker transport lands. Expired or closed sessions return 410.</p></div>';
+}
+
+function renderFilesPage(body) {
+  body.innerHTML =
+    '<div class="panel"><h3>Files (SFTP)</h3>' +
+      '<p class="banner info">Unavailable. The file browser transport is not implemented (P2), so no sample files or directory listings are shown.</p>' +
+      '<p class="note">Files will appear here only when the broker can list them under the same server-side authorization gates.</p></div>';
+}
+
+function renderAutomationsPage(body) {
+  body.innerHTML =
+    '<div class="panel"><h3>Automations</h3>' +
+      '<p class="banner info">Not available. This Day 1 prototype has no automation scheduler or job backend.</p>' +
+      '<p class="note">Nothing is scheduled, simulated or queued from this screen.</p></div>';
+}
+
+function renderAuditPage(body) {
+  body.innerHTML =
+    '<div class="panel"><div class="flex"><h3>Workspace audit</h3>' +
+      '<button type="button" class="btn small" data-refresh-audit="1">Refresh</button></div>' +
+      '<p class="muted small">' + esc(auditScopeLabel()) + '</p>' +
+      '<div id="auditList"></div>' +
+      '<button type="button" class="btn" data-load-more-audit="1"' + (STATE.auditHasMore ? '' : ' hidden') + '>Load more</button>' +
+      '<p class="note">Rows are written server-side; detail values are redacted before storage.</p></div>';
+  renderEventList($('#auditList'), STATE.audit);
+}
+
+function renderSettingsPage(body) {
+  const me = STATE.me;
+  const account = me
+    ? '<dl class="detail-grid">' +
+        '<div><dt>Email</dt><dd>' + esc(me.email) + '</dd></div>' +
+        '<div><dt>Role</dt><dd>' + esc(me.role) + '</dd></div>' +
+        '<div><dt>MFA</dt><dd>' + (me.mfa_enabled ? 'enabled' : 'not enrolled') + '</dd></div>' +
+        '<div><dt>Permissions</dt><dd>' + esc((me.permissions || []).join(', ') || 'none') + '</dd></div>' +
+      '</dl>'
+    : '<p class="muted">Account details are unavailable.</p>';
+  body.innerHTML =
+    '<div class="panel"><h3>Account</h3>' + account + '</div>' +
+    '<div class="panel support-gap"><h3>UI security notes</h3><ul class="policy-list">' +
+      '<li>No Clipboard API access: the workspace never reads or writes the clipboard.</li>' +
+      '<li>No global keyboard capture: shortcuts are limited to / (search), Escape (dialogs) and arrow keys inside tabs.</li>' +
+      '<li>The terminal has no input until the SSH broker transport lands.</li>' +
+      '<li>Launch tokens live in memory only; nothing is written to localStorage or a service worker.</li>' +
+      '<li>The strict CSP allows scripts and styles from this origin only.</li>' +
+    '</ul></div>' +
+    '<div class="panel support-gap"><h3>Gateway</h3>' +
+      '<p class="muted small">RDP and VNC launch through a server-side Guacamole broker. The browser never receives the Guacamole admin credentials; each session link is a one-time server authorization.</p>' +
+      '<p class="note">An administrator configures GUAC_API_URL, GUAC_ADMIN_USER, GUAC_ADMIN_PASS and GUAC_TOKEN_TTL.</p></div>';
+}
+
+/* --- actions --------------------------------------------------------------- */
+
+function navigate(view) {
+  if (!NAV_ITEMS.some((item) => item.id === view)) view = 'overview';
+  STATE.view = view;
+  const crumb = $('#crumb');
+  const item = NAV_ITEMS.find((entry) => entry.id === view);
+  if (crumb && item) crumb.textContent = item.label;
+  const overview = $('#view-overview');
+  const page = $('#view-page');
+  if (overview) overview.classList.toggle('active', view === 'overview');
+  if (page) page.classList.toggle('active', view !== 'overview');
+  renderNav();
+  if (view !== 'overview') renderPage();
+  if (view === 'overview') {
+    const main = $('#mainContent');
+    if (main) main.focus({ preventScroll: true });
+  }
+}
+
+function selectSession(sessionId) {
+  STATE.selectedSessionId = Number(sessionId);
+  renderSessionTabs();
+  renderSessions();
+}
+
+async function toggleFavorite(deviceId) {
+  const device = STATE.devices.find((item) => String(item.id) === String(deviceId));
+  if (!device) return;
+  clearError();
+  try {
+    await api('/api/devices/' + device.id + '/favorite', { method: device.favorite ? 'DELETE' : 'POST' });
+    device.favorite = !device.favorite;
+    renderAll();
+    toast(device.favorite ? 'Added to favorites' : 'Removed from favorites');
+  } catch (error) {
+    showError(errorMessage(error, 'Could not update the favorite.'));
+  }
+}
+
+async function createOrLaunch(protocol, host, name) {
+  const value = String(host || '').trim();
+  if (!value) {
+    showError('Enter a hostname, IP address or RustDesk ID.');
+    return;
+  }
+  clearError();
+  const existing = STATE.devices.find((device) => device.protocol === protocol && String(device.host || '').toLowerCase() === value.toLowerCase());
+  if (existing) {
+    await launchDevice(existing.id);
+    return;
+  }
+  let created;
+  try {
+    created = await api('/api/devices', {
+      method: 'POST',
+      body: JSON.stringify({ name: String(name || '').trim() || value, protocol, host: value }),
+    });
+  } catch (error) {
+    showError(errorMessage(error, 'The device could not be saved.'));
+    return;
+  }
+  await loadDevices();
+  renderAll();
+  toast('Device saved to the inventory');
+  await launchDevice(created.id);
+}
+
+async function launchDevice(deviceId) {
+  const device = STATE.devices.find((item) => String(item.id) === String(deviceId));
+  if (!device) {
+    showError('That device is no longer in the visible inventory.');
+    return;
+  }
+  clearError();
+  const result = $('#launchResult');
+  if (result) result.hidden = true;
+  try {
+    if (device.protocol === 'ssh') await launchSsh(device);
+    else if (device.protocol === 'rdp' || device.protocol === 'vnc') await launchGuac(device);
+    else if (device.protocol === 'rustdesk') await launchRustdesk(device);
+    else showError('Unsupported protocol: ' + device.protocol);
+  } catch (error) {
+    showError(errorMessage(error, 'The launch failed.'));
+    toast('Launch failed');
+  }
+}
+
+async function launchSsh(device) {
+  const data = await api('/api/devices/' + device.id + '/ssh-launch', { method: 'POST', body: '{}' });
+  await loadSessions();
+  await loadAudit(true);
+  STATE.selectedSessionId = data.session_id;
+  renderAll();
+  navigate('overview');
+  showLaunchResult({
+    title: 'SSH session authorized',
+    message: 'Session #' + data.session_id + ' for ' + device.name + ' is active until ' + formatAbsolute(data.expires_at) + '.',
+    note: 'Transport pending (P2): no shell is attached and no command output is simulated. Known-host mode: ' + (data.known_hosts_mode || 'strict') + '.',
+  });
+  toast('SSH authorization created. Transport pending.');
+}
+
+async function launchGuac(device) {
+  const data = await api('/api/devices/' + device.id + '/' + device.protocol + '-launch', { method: 'POST', body: '{}' });
+  const link = safeSameOriginPath(data.launch_url);
+  if (!link) throw new Error('The server returned an invalid launch URL.');
+  STATE.launchLinks.set(data.session_id, link);
+  await loadSessions();
+  await loadAudit(true);
+  STATE.selectedSessionId = data.session_id;
+  renderAll();
+  navigate('overview');
+  showLaunchResult({
+    title: protocolLabel(device.protocol) + ' session authorized',
+    message: 'The gateway link for ' + device.name + ' expires in ' + data.expires_in + ' seconds. NEXUS does not stream the desktop in this page.',
+    link,
+    linkLabel: 'Open authorized session',
+    note: 'The link is a one-time server authorization. Gateway credentials never reach the browser.',
+  });
+  toast('Authorized ' + protocolLabel(device.protocol) + ' session');
+}
+
+async function launchRustdesk(device) {
+  const data = await api('/api/devices/' + device.id + '/rustdesk-launch', { method: 'POST', body: '{}' });
+  const link = safeRustdeskUrl(data.client_url);
+  if (!link) throw new Error('The server returned an invalid RustDesk client URL.');
+  await loadAudit(true);
+  renderAll();
+  navigate('support');
+  showLaunchResult({
+    title: 'RustDesk link ready',
+    message: 'Open the link on a workstation with the RustDesk client installed. NEXUS does not proxy this stream.',
+    link,
+    linkLabel: 'Open RustDesk client',
+    note: data.instructions,
+  });
+  toast('RustDesk client link issued');
+}
+
+async function closeSession(sessionId) {
+  clearError();
+  try {
+    await api('/api/sessions/' + sessionId + '/close', { method: 'DELETE' });
+    await Promise.all([loadSessions(), loadAudit(true)]);
+    if (STATE.selectedSessionId === Number(sessionId)) STATE.selectedSessionId = null;
+    renderAll();
+    toast('Session closed');
+  } catch (error) {
+    showError(errorMessage(error, 'Could not close the session.'));
+  }
+}
+
+async function loadMoreAudit() {
+  clearError();
+  try {
+    await loadAudit(false);
+    renderEvents();
+    renderMetrics();
+    if (STATE.view === 'audit') renderPage();
+  } catch (error) {
+    showError(errorMessage(error, 'Could not load more audit events.'));
+  }
+}
+
+async function refreshAudit() {
+  clearError();
+  try {
+    await loadAudit(true);
+    renderEvents();
+    renderMetrics();
+    if (STATE.view === 'audit') renderPage();
+    toast('Audit feed refreshed');
+  } catch (error) {
+    showError(errorMessage(error, 'Could not refresh the audit feed.'));
+  }
+}
+
+/* --- modal ----------------------------------------------------------------- */
+
+function modalFocusable() {
+  const modal = $('#modalback');
+  if (!modal) return [];
+  return Array.from(modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href]'))
+    .filter((element) => element.offsetParent !== null);
+}
+
+function openModal(protocol) {
+  const backdrop = $('#modalback');
+  if (!backdrop) return;
+  STATE.lastFocus = document.activeElement;
+  backdrop.hidden = false;
+  if (protocol && PROTOCOLS.includes(protocol)) {
+    const select = $('#modalProtocol');
+    if (select) select.value = protocol;
+  }
+  const host = $('#modalHost');
+  if (host) host.value = '';
+  const name = $('#modalName');
+  if (name) name.value = '';
+  window.requestAnimationFrame(() => {
+    const select = $('#modalProtocol');
+    if (select) select.focus();
+  });
+}
+
+function closeModal() {
+  const backdrop = $('#modalback');
+  if (!backdrop || backdrop.hidden) return;
+  backdrop.hidden = true;
+  const restore = STATE.lastFocus;
+  STATE.lastFocus = null;
+  if (restore && typeof restore.focus === 'function') restore.focus();
+}
+
+function trapModalFocus(event) {
+  const focusable = modalFocusable();
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+async function saveAndConnect() {
+  const protocol = $('#modalProtocol').value;
+  const host = $('#modalHost').value;
+  const name = $('#modalName').value;
+  if (!String(host).trim()) {
+    showError('Enter a hostname, IP address or RustDesk ID.');
+    const field = $('#modalHost');
+    if (field) field.focus();
+    return;
+  }
+  closeModal();
+  await createOrLaunch(protocol, host, name);
+}
+
+/* --- fullscreen ------------------------------------------------------------ */
+
+function setupFullscreen() {
+  const button = $('#fullscreenToggle');
+  const panel = $('#previewPanel');
+  if (!button || !panel) return;
+  if (!document.fullscreenEnabled || typeof panel.requestFullscreen !== 'function') {
+    button.hidden = true;
+    return;
+  }
+  button.addEventListener('click', async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await panel.requestFullscreen();
+    } catch (error) {
+      showError('Fullscreen is not available in this browser.');
+    }
+  });
+  document.addEventListener('fullscreenchange', () => {
+    const active = document.fullscreenElement === panel;
+    button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    button.setAttribute('aria-label', active ? 'Exit fullscreen session viewer' : 'Toggle fullscreen session viewer');
+  });
+}
+
+/* --- events ---------------------------------------------------------------- */
+
+function init() {
+  setupFullscreen();
+
+  document.addEventListener('click', (event) => {
+    const target = event.target.closest('button, a');
+    if (!target) return;
+
+    if (target.dataset.nav) {
+      navigate(target.dataset.nav);
+      return;
+    }
+    if (target.dataset.action === 'new') {
+      openModal();
+      return;
+    }
+    if (target.dataset.proto) {
+      openModal(target.dataset.proto);
+      return;
+    }
+    if (target.dataset.quick) {
+      STATE.protocol = target.dataset.quick;
+      renderQuick();
+      return;
+    }
+    if (target.dataset.sessionTab) {
+      selectSession(target.dataset.sessionTab);
+      return;
+    }
+    if (target.dataset.openSession) {
+      selectSession(target.dataset.openSession);
+      navigate('overview');
+      return;
+    }
+    if (target.dataset.closeSession) {
+      closeSession(target.dataset.closeSession);
+      return;
+    }
+    if (target.dataset.connectDevice) {
+      launchDevice(target.dataset.connectDevice);
+      return;
+    }
+    if (target.dataset.device) {
+      launchDevice(target.dataset.device);
+      return;
+    }
+    if (target.dataset.favorite) {
+      toggleFavorite(target.dataset.favorite);
+      return;
+    }
+    if (target.dataset.refreshAudit) {
+      refreshAudit();
+      return;
+    }
+    if (target.dataset.loadMoreAudit) {
+      loadMoreAudit();
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    const backdrop = $('#modalback');
+    if (backdrop && !backdrop.hidden) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeModal();
+        return;
+      }
+      if (event.key === 'Tab') {
+        trapModalFocus(event);
+        return;
+      }
+    }
+
+    if (event.key === '/' && !isTyping(event.target)) {
+      event.preventDefault();
+      const search = $('#globalSearch');
+      if (search) search.focus();
+      return;
+    }
+
+    const tab = event.target.closest('[role="tab"][data-session-tab]');
+    if (!tab) return;
+    const tabs = Array.from(document.querySelectorAll('[role="tab"][data-session-tab]'));
+    const index = tabs.indexOf(tab);
+    let next = null;
+    if (event.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length];
+    else if (event.key === 'ArrowLeft') next = tabs[(index - 1 + tabs.length) % tabs.length];
+    else if (event.key === 'Home') next = tabs[0];
+    else if (event.key === 'End') next = tabs[tabs.length - 1];
+    if (!next) return;
+    event.preventDefault();
+    const id = next.dataset.sessionTab;
+    selectSession(id);
+    window.requestAnimationFrame(() => {
+      const replacement = document.querySelector('[data-session-tab="' + id + '"]');
+      if (replacement) replacement.focus();
+    });
+  });
+
+  const quickConnect = $('#quickConnect');
+  if (quickConnect) {
+    quickConnect.addEventListener('click', () => {
+      const host = $('#host') ? $('#host').value : '';
+      createOrLaunch(STATE.protocol, host, '');
+    });
+  }
+
+  const hostField = $('#host');
+  if (hostField) {
+    hostField.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        const host = $('#host').value;
+        createOrLaunch(STATE.protocol, host, '');
+      }
+    });
+  }
+
+  const search = $('#globalSearch');
+  if (search) {
+    search.addEventListener('input', () => {
+      window.clearTimeout(STATE.searchTimer);
+      STATE.searchTimer = window.setTimeout(() => {
+        if (STATE.view !== 'devices') navigate('devices');
+        else renderPage();
+      }, 180);
+    });
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        if (STATE.view !== 'devices') navigate('devices');
+        else renderPage();
+      }
+    });
+  }
+
+  const addFav = $('#addFav');
+  if (addFav) addFav.addEventListener('click', () => navigate('devices'));
+
+  const create = $('#createConnection');
+  if (create) create.addEventListener('click', saveAndConnect);
+
+  const close = $('#closeModal');
+  if (close) close.addEventListener('click', closeModal);
+
+  const cancel = $('#cancelModal');
+  if (cancel) cancel.addEventListener('click', closeModal);
+
+  const backdrop = $('#modalback');
+  if (backdrop) {
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) closeModal();
+    });
+  }
+
+  const cancelOnEscape = (event) => {
+    if (event.key === 'Escape') closeModal();
+  };
+  document.addEventListener('keydown', cancelOnEscape);
+
+  renderNav();
+  renderQuick();
+  refreshAll();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}

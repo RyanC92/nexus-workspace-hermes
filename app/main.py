@@ -765,6 +765,19 @@ def _session_json(remote):
     }
 
 
+def _audit_json(row):
+    """Audit row safe for the workspace UI (identifiers, never credentials)."""
+    return {
+        'id': row.id,
+        'event': row.event,
+        'user_id': row.user_id,
+        'ip': row.ip,
+        'correlation_id': row.correlation_id,
+        'detail': row.detail,
+        'timestamp': _as_utc(row.timestamp).isoformat() if row.timestamp else None,
+    }
+
+
 def _guac_unconfigured_response():
     return jsonify({
         'error': 'guac_unconfigured',
@@ -1636,6 +1649,40 @@ def list_sessions():
         query = query.filter(RemoteSession.user_id == user.id)
     rows = query.order_by(RemoteSession.id.desc()).limit(200).all()
     return jsonify({'sessions': [_session_json(row) for row in rows]})
+
+
+# --- workspace audit feed ---------------------------------------------------------
+
+@app.get('/api/audit')
+@require_permission('workspace:use')
+def api_audit():
+    """Paginated audit feed for the workspace.
+
+    Every authenticated user can read their own events. Roles with audit:read
+    (owner, admin, auditor) see the whole workspace, matching /admin/audit and
+    never widening visibility beyond what RBAC already grants.
+    """
+    user = current_user()
+    try:
+        limit = int(request.args.get('limit', '50'))
+        offset = int(request.args.get('offset', '0'))
+    except (TypeError, ValueError):
+        return _api_error('limit and offset must be integers')
+    if limit < 1 or limit > 200:
+        return _api_error('limit must be between 1 and 200')
+    if offset < 0:
+        return _api_error('offset must be zero or greater')
+
+    query = Audit.query
+    if not has_permission(user, 'audit:read'):
+        query = query.filter(Audit.user_id == user.id)
+    rows = query.order_by(Audit.id.desc()).offset(offset).limit(limit + 1).all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return jsonify({
+        'events': [_audit_json(row) for row in rows],
+        'pagination': {'limit': limit, 'offset': offset, 'count': len(rows), 'has_more': has_more},
+    })
 
 
 @app.get('/guac/<int:session_id>')

@@ -373,7 +373,8 @@ def test_workspace_uses_inventory_api_instead_of_sample_fleet(client, make_user)
     script = client.get("/static/js/workspace.js")
     assert script.status_code == 200
     assert b"/api/devices" in script.data
-    assert b"DEMO_DEVICES" in script.data
+    # P1 UI: the demo fallback is gone entirely; an empty inventory stays empty.
+    assert b"DEMO_DEVICES" not in script.data
     assert b"const devices=[{name:'prod-app-01'" not in script.data
 
 

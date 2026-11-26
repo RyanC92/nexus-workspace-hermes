@@ -1,6 +1,6 @@
 # Nexus Workspace
 
-**Status: development starter, NOT production ready.** This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API. RDP **and VNC** launches are **authorized by NEXUS before** any Guacamole gateway session is created; SSH has a real authorization/session stub but no transport yet, and RustDesk hands off to the native client without browser embedding. The dashboard activity, terminal, file browser and audit panels remain **simulated**. The dashboard shows sample fleet data only when the database is empty, and labels it **Demo**.
+**Status: development starter, NOT production ready.** This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API. RDP **and VNC** launches are **authorized by NEXUS before** any Guacamole gateway session is created; SSH has a real authorization/session stub but no transport yet, and RustDesk hands off to the native client without browser embedding. The workspace dashboard is bound to real server data: visible devices from `GET /api/devices`, authorized `RemoteSession` rows from `GET /api/sessions`, and a paginated audit feed from `GET /api/audit`. Terminal input and SFTP file browsing are explicitly **pending/unavailable** until the P2 transports land; no shell output or sample files are rendered. See `docs/UI_SECURITY.md` for the clipboard, keyboard and CSP notes.
 
 ## Local start
 
@@ -47,6 +47,7 @@ The `guacamole/` directory contains gateway setup notes and compose configuratio
 - `POST /api/devices/<id>/rdp-launch` and `POST /api/devices/<id>/vnc-launch` create an active `remote_session` and return `{launch_url, session_id, expires_in, expires_at}`; they fail with 403 (no control access), 400 (bad host/wrong protocol), 409 (no mapping), 502 (gateway rejected auth) or 503 (gateway unconfigured).
 - `GET /guac/<session_id>?t=...` is the authorization gate; it redirects to Guacamole only for a live NEXUS login, an active unexpired session, and a matching opaque launch token.
 - `GET /api/sessions` lists own sessions (owner/admin see all); `DELETE /api/sessions/<id>/close` ends one and audits `session_end`.
+- `GET /api/audit?limit=50&offset=0` returns the workspace audit feed newest-first with `{events, pagination}`. Operators and other non-audit roles see only their own rows; roles with `audit:read` (owner, admin, auditor) see all rows, matching `/admin/audit`. `limit` is 1–200 and invalid values return 400. The workspace UI uses this endpoint for its activity panel and Audit Logs page.
 
 ## SSH and RustDesk brokers
 
@@ -68,7 +69,7 @@ procedure, disaster recovery and volume-snapshot notes are in `docs/BACKUP.md`.
 
 ## Known limitations / production blockers
 
-- Device inventory persistence, tagging, favorites and owner/folder sharing are implemented and authorized server-side. SSH is an authorization/session stub with no transport; RustDesk is a native-client handoff, not browser embedding. A centralized audit viewer and credential brokering are still missing; the dashboard activity/session panels remain simulated.
+- Device inventory persistence, tagging, favorites and owner/folder sharing are implemented and authorized server-side. SSH is an authorization/session stub with no transport; RustDesk is a native-client handoff, not browser embedding. The workspace activity feed and Audit Logs page read the real `/api/audit` endpoint. Terminal input, SFTP file browsing and automations remain unavailable; credential brokering is still missing.
 - No backup codes, password reset, account administration UI, account recovery, email verification, or session revocation dashboard.
 - TOTP seeds are encrypted at rest with `NEXUS_TOTP_KEY` (Fernet envelope encryption). Rotate keys by prepending the new key to the comma-separated value; old keys remain valid for decryption. Recovery codes are hashed, single-use and shown once.
 - Existing plaintext TOTP seeds are cleared by migration `0002_authz_lifecycle`, so affected users must re-enroll.
