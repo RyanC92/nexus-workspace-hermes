@@ -1,8 +1,9 @@
 """NEXUS Day 1 identity-gated prototype with server-side authorization.
 
-No remote protocol server is implemented.  Every authenticated route runs
-through the permission decorator; the browser never supplies its own role or
-device ownership.
+No remote transport is implemented yet: SSH, RDP and VNC launches are real
+authorization gates with P2 transports. Every authenticated route runs through
+the permission decorator; the browser never supplies its own role or device
+ownership.
 """
 import hashlib
 import hmac
@@ -138,6 +139,12 @@ MAX_NOTES_LENGTH = 2000
 GUAC_HTTP_TIMEOUT = 8
 GUAC_DEFAULT_DATA_SOURCE = 'default'
 GUAC_CONNECTION_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+GUAC_PROTOCOLS = ('rdp', 'vnc')
+# SSH Day1 broker settings. The transport itself is P2; these gates are real.
+SSH_STRICT_VALUES = frozenset({'', '1', 'true', 'yes', 'on', 'strict'})
+SSH_PERMISSIVE_VALUES = frozenset({'0', 'false', 'no', 'off', 'accept-new', 'permissive'})
+SSH_FINGERPRINT_FIELDS = ('host_key', 'host_fingerprint', 'fingerprint', 'known_hosts_entry')
+RUSTDESK_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 
 
 def _utcnow():
@@ -530,6 +537,21 @@ def _normalize_protocol(raw):
     return str(raw or '').strip().lower()
 
 
+def _validate_device_target(protocol, host):
+    """Validate a saved host for its protocol.
+
+    RustDesk stores a client-side peer ID, not a host the NEXUS server dials,
+    so it must never be resolved or sent to netguard. Every server-dialled
+    protocol still goes through validate_device_host.
+    """
+    if protocol == 'rustdesk':
+        value = (host or '').strip()
+        if not value or not RUSTDESK_ID_RE.match(value) or value in ('.', '..'):
+            return False, 'rustdesk_invalid'
+        return True, ''
+    return validate_device_host(host)
+
+
 def _normalize_tag(raw):
     return ' '.join(str(raw or '').strip().lower().split())
 
@@ -618,6 +640,25 @@ def guac_config():
 def guac_configured():
     config = guac_config()
     return bool(config['api_url'] and config['admin_user'] and config['admin_pass'])
+
+
+def ssh_known_hosts_mode():
+    """Return the server-side SSH host-key policy: 'strict' or 'accept-new'.
+
+    Strict is the default and also the fail-closed choice for an unrecognised
+    value. In strict mode a browser-supplied host key is never trusted; the P2
+    transport must verify the host against a server-managed known_hosts store.
+    """
+    raw = (os.environ.get('SSH_KNOWN_HOSTS_STRICT') or '').strip().lower()
+    if raw in SSH_PERMISSIVE_VALUES:
+        return 'accept-new'
+    if raw in SSH_STRICT_VALUES:
+        return 'strict'
+    return 'strict'
+
+
+def ssh_launch_ttl():
+    return _bounded_int_env('SSH_LAUNCH_TTL', 3600, 60)
 
 
 class GuacError(Exception):
@@ -727,10 +768,10 @@ def _session_json(remote):
 def _guac_unconfigured_response():
     return jsonify({
         'error': 'guac_unconfigured',
-        'detail': ('RDP gateway is not configured. Set GUAC_API_URL, '
+        'detail': ('Remote desktop gateway is not configured. Set GUAC_API_URL, '
                    'GUAC_ADMIN_USER and GUAC_ADMIN_PASS on the NEXUS server.'),
         'instructions': ('Deploy the Guacamole stack independently, set the '
-                         'GUAC_* variables, and assign guac_connection_id to the RDP device.'),
+                         'GUAC_* variables, and assign guac_connection_id to the RDP or VNC device.'),
     }), 503
 
 
@@ -1033,9 +1074,11 @@ def create_device():
             return _api_error('folder not found or not owned by you', 403)
     host = (body.get('host') or '').strip() or None
     if host:
-        allowed, reason = validate_device_host(host)
+        allowed, reason = _validate_device_target(protocol, host)
         if not allowed:
             log('device_host_rejected', user.id, detail=reason)
+            if reason == 'rustdesk_invalid':
+                return _api_error('RustDesk ID is invalid')
             return _api_error('host is not permitted', 400)
     # Ownership is always derived from the authenticated session.
     device = Device(name=name, protocol=protocol, host=host, owner_id=user.id, folder_id=folder_id,
@@ -1090,9 +1133,12 @@ def update_device(device_id):
     if 'host' in body:
         host = (body.get('host') or '').strip() or None
         if host:
-            allowed, reason = validate_device_host(host)
+            target_protocol = protocol if protocol is not None else device.protocol
+            allowed, reason = _validate_device_target(target_protocol, host)
             if not allowed:
                 log('device_host_rejected', user.id, detail=reason)
+                if reason == 'rustdesk_invalid':
+                    return _api_error('RustDesk ID is invalid')
                 return _api_error('host is not permitted', 400)
 
     if name is not None:
@@ -1337,25 +1383,25 @@ def unshare_folder(folder_id, user_id):
     return jsonify({'status': 'ok', 'user_id': user_id})
 
 
-# --- native RDP sessions (Guacamole) ----------------------------------------------
+# --- native RDP/VNC sessions (Guacamole) ------------------------------------------
 
-@app.post('/api/devices/<int:device_id>/rdp-launch')
-@require_permission('device:control')
-def rdp_launch(device_id):
-    """Authorize an RDP launch before any gateway session exists.
+def _guac_launch_device(device_id, protocol):
+    """Authorize a gateway launch before any Guacamole session exists.
 
     Ordering matters: NEXUS permissions, device access, protocol and host
     validation all pass before the gateway is contacted. The Guacamole admin
     credentials stay in this process and are never returned to the browser.
     """
+    if protocol not in GUAC_PROTOCOLS:
+        raise ValueError('unsupported Guacamole protocol')
     user = current_user()
     device = db.session.get(Device, device_id)
     if not device:
         return _api_error('device not found', 404)
     if not can_access_device(user, device, 'control'):
         return _api_error('forbidden', 403)
-    if device.protocol != 'rdp':
-        return _api_error('rdp-launch requires an rdp device')
+    if device.protocol != protocol:
+        return _api_error(f'{protocol}-launch requires a {protocol} device')
     host = (device.host or '').strip()
     if not host:
         return _api_error('device has no host configured')
@@ -1363,7 +1409,7 @@ def rdp_launch(device_id):
     # device record was saved (DNS rebinding).
     allowed, reason = validate_device_host(host)
     if not allowed:
-        log('rdp_launch_rejected', user.id, detail=reason)
+        log(f'{protocol}_launch_rejected', user.id, detail=reason)
         return _api_error('host is not permitted', 400)
     if not guac_configured():
         return _guac_unconfigured_response()
@@ -1386,7 +1432,7 @@ def rdp_launch(device_id):
     )
     db.session.add(remote)
     db.session.commit()
-    log('session_start', user.id, detail=f'session={remote.id} device={device.id} protocol=rdp')
+    log('session_start', user.id, detail=f'session={remote.id} device={device.id} protocol={protocol}')
 
     try:
         auth_token, data_source = _guac_authenticate(config)
@@ -1397,10 +1443,10 @@ def rdp_launch(device_id):
         remote.ended_at = _utcnow()
         remote.guac_token_ref = None
         db.session.commit()
-        log('rdp_launch_failed', user.id, detail=f'session={remote.id} {error.code}')
+        log(f'{protocol}_launch_failed', user.id, detail=f'session={remote.id} {error.code}')
         return jsonify({
             'error': 'guac_unavailable',
-            'detail': 'The RDP gateway could not validate the session.',
+            'detail': f'The {protocol.upper()} gateway could not validate the session.',
         }), 502
 
     return jsonify({
@@ -1408,6 +1454,158 @@ def rdp_launch(device_id):
         'session_id': remote.id,
         'expires_in': ttl,
         'expires_at': _session_json(remote)['expires_at'],
+    })
+
+
+@app.post('/api/devices/<int:device_id>/rdp-launch')
+@require_permission('device:control')
+def rdp_launch(device_id):
+    """Authorize an RDP launch through the server-side Guacamole gateway."""
+    return _guac_launch_device(device_id, 'rdp')
+
+
+@app.post('/api/devices/<int:device_id>/vnc-launch')
+@require_permission('device:control')
+def vnc_launch(device_id):
+    """Authorize a VNC launch through the same Guacamole gateway path.
+
+    VNC and RDP share the server-side token broker; the browser still never
+    sees a Guacamole credential or owns the endpoint mapping.
+    """
+    return _guac_launch_device(device_id, 'vnc')
+
+
+# --- SSH broker (Day1 authorization stub; transport is P2) -----------------------
+
+@app.post('/api/devices/<int:device_id>/ssh-launch')
+@require_permission('device:control')
+def ssh_launch(device_id):
+    """Authorize an SSH session and return the browser attach stub.
+
+    The real transport (paramiko/asyncssh plus a browser WebSocket terminal) is
+    P2. Everything before the transport is real: NEXUS permissions, control
+    access, protocol, host validation, known-host policy, the persisted
+    RemoteSession row and audit events.
+    """
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_access_device(user, device, 'control'):
+        return _api_error('forbidden', 403)
+    if device.protocol != 'ssh':
+        return _api_error('ssh-launch requires an ssh device')
+    host = (device.host or '').strip()
+    if not host:
+        return _api_error('device has no host configured')
+    # Re-validate immediately before dialling: DNS may have changed since the
+    # device record was saved (DNS rebinding).
+    allowed, reason = validate_device_host(host)
+    if not allowed:
+        log('ssh_launch_rejected', user.id, detail=reason)
+        return _api_error('host is not permitted', 400)
+
+    mode = ssh_known_hosts_mode()
+    body = _json_body()
+    if not hasattr(body, 'get'):
+        body = {}
+    if mode == 'strict':
+        supplied = [field for field in SSH_FINGERPRINT_FIELDS if body.get(field)]
+        if supplied:
+            log('ssh_launch_rejected', user.id, detail='browser_host_key')
+            return _api_error('browser-supplied host keys are not accepted in strict known-host mode')
+
+    ttl = ssh_launch_ttl()
+    now = _utcnow()
+    remote = RemoteSession(
+        user_id=user.id,
+        device_id=device.id,
+        protocol='ssh',
+        status='active',
+        started_at=now,
+        expires_at=now + timedelta(seconds=ttl),
+        guac_token_ref=None,
+    )
+    db.session.add(remote)
+    db.session.commit()
+    log('session_start', user.id,
+        detail=f'session={remote.id} device={device.id} protocol=ssh known_hosts={mode}')
+
+    return jsonify({
+        'session_id': remote.id,
+        'websocket_url': url_for('ssh_attach', session_id=remote.id),
+        'protocol': 'ssh',
+        'transport': 'pending',
+        'known_hosts_mode': mode,
+        'expires_in': ttl,
+        'expires_at': _session_json(remote)['expires_at'],
+    })
+
+
+@app.get('/ssh/<int:session_id>')
+@require_auth
+def ssh_attach(session_id):
+    """Authorized attach stub for the future WebSocket terminal.
+
+    The same live-login, owner, active and expiry gates as the Guacamole proxy
+    apply before any transport can be opened. Until P2 lands the endpoint
+    returns 501 instead of pretending to stream a shell.
+    """
+    user = current_user()
+    remote = db.session.get(RemoteSession, session_id)
+    if not remote or remote.protocol != 'ssh':
+        abort(404)
+    if remote.user_id != user.id and user.role not in ('owner', 'admin'):
+        abort(404)
+    if remote.status != 'active':
+        return jsonify({'error': 'session_closed',
+                        'detail': 'This SSH session is already closed.'}), 410
+    if remote.expires_at and _as_utc(remote.expires_at) < _utcnow():
+        remote.status = 'closed'
+        remote.ended_at = _utcnow()
+        db.session.commit()
+        log('session_expired', user.id, detail=f'session={remote.id}')
+        return jsonify({'error': 'session_expired',
+                        'detail': 'This SSH session authorization has expired. Launch it again.'}), 410
+    return jsonify({
+        'error': 'ssh_transport_pending',
+        'detail': ('The SSH transport is not implemented yet (P2). This stub proves the '
+                   'authorization and session lifecycle only.'),
+    }), 501
+
+
+# --- RustDesk native-client launch -------------------------------------------------
+
+@app.post('/api/devices/<int:device_id>/rustdesk-launch')
+@require_permission('device:control')
+def rustdesk_launch(device_id):
+    """Return a native RustDesk client URI; NEXUS never embeds the stream.
+
+    RustDesk is not proxied by NEXUS in Day 1. The response is a client-side
+    deep link and operator instructions only: no password, relay key or token
+    is ever placed in the browser.
+    """
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_access_device(user, device, 'control'):
+        return _api_error('forbidden', 403)
+    if device.protocol != 'rustdesk':
+        return _api_error('rustdesk-launch requires a rustdesk device')
+    remote_id = (device.host or '').strip()
+    if not remote_id:
+        return _api_error('device has no RustDesk ID configured')
+    if not RUSTDESK_ID_RE.match(remote_id) or remote_id in ('.', '..'):
+        return _api_error('RustDesk ID is invalid')
+
+    log('rustdesk_launch', user.id, detail=f'device={device.id}')
+    return jsonify({
+        'client_url': 'rustdesk://' + quote(remote_id, safe=''),
+        'protocol': 'rustdesk',
+        'instructions': ('Open this link on a workstation with the RustDesk client installed. '
+                         'The client connects through the operator-configured relay; NEXUS does '
+                         'not proxy the stream and never receives the RustDesk password.'),
     })
 
 
@@ -1474,7 +1672,8 @@ def guac_launch(session_id):
         return _guac_unconfigured_response()
 
     device = db.session.get(Device, remote.device_id)
-    if not device or device.protocol != 'rdp' or not device.guac_connection_id:
+    if (remote.protocol not in GUAC_PROTOCOLS or not device
+            or device.protocol != remote.protocol or not device.guac_connection_id):
         return jsonify({'error': 'guac_connection_unmapped',
                         'detail': 'The device has no server-managed Guacamole connection id.'}), 409
 
