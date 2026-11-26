@@ -1,8 +1,9 @@
-# Native Guacamole RDP (P1: authorized launch)
+# Native Guacamole RDP and VNC (P1: authorized launch)
 
-NEXUS now authorizes every RDP launch **before** a Guacamole session exists.
-The browser never receives Guacamole admin credentials and never owns the
-endpoint-to-connection mapping.
+NEXUS authorizes every RDP **and VNC** launch **before** a Guacamole session
+exists. The browser never receives Guacamole admin credentials and never owns
+the endpoint-to-connection mapping. VNC uses the same broker; see
+`docs/VNC_VIA_GUACAMOLE.md` for the VNC-specific contract and checks.
 
 > **Scope.** This is the P1 authorization gate and launch proxy. A full
 > bidirectional Guacamole WebSocket tunnel remains **P2** (see below). The
@@ -56,6 +57,10 @@ If any required value is missing, `rdp-launch` returns:
 with HTTP 503. The UI shows this message instead of opening a tab.
 
 ## API contract
+
+VNC has an identical contract at `POST /api/devices/<id>/vnc-launch` (it
+requires `protocol == 'vnc'`). The shared `GET /guac/<session_id>` gate accepts
+both RDP and VNC sessions and verifies the device protocol still matches.
 
 ### `POST /api/devices/<id>/rdp-launch`
 
