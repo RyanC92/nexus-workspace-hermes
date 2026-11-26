@@ -1,0 +1,37 @@
+# Nexus Workspace
+
+**Status: development starter, NOT production ready.** This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. The workspace, device counts, terminal, SSH/VNC/RustDesk sessions, and audit UI are **synthetic**. RDP opens an independently configured Guacamole gateway; it is **not** embedded and not authorized through NEXUS RBAC.
+
+## Local start
+
+1. Copy `.env.example` to `.env`; generate unique random values for `NEXUS_SECRET_KEY` and `POSTGRES_PASSWORD`.
+2. For loopback-only HTTP development set `NEXUS_SECURE_COOKIES=0`. **Never use this in production.**
+3. Run `docker compose up --build -d`.
+4. Run `docker compose exec -it nexus flask --app app.main create-user` and enter email, role and a strong password.
+5. Open `http://127.0.0.1:8080`, sign in and enroll TOTP.
+6. Shut down with `docker compose down` (do not use `-v` unless you intend to delete database data).
+
+The Docker app is bound to localhost by default; put a properly configured TLS reverse proxy in front of it before any network deployment. **Do not expose this development build to the internet.**
+
+## OIDC (development integration)
+
+Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and configure the provider callback URL `https://YOUR_HOST/oidc/callback`. An admin must create the local user and bind the **verified provider `sub`** with `docker compose exec -it nexus flask --app app.main bind-oidc`. OIDC users also perform NEXUS TOTP. No JIT provisioning, group claims, SCIM or automatic account linking is enabled.
+
+## Guacamole RDP
+
+The `guacamole/` directory contains the prior gateway setup notes and compose configuration. Deploy and initialize it independently, create RDP connections in Guacamole, then use the NEXUS Settings page to set the Guacamole URL and endpoint ID mappings. **NEXUS does not proxy the RDP stream or manage Guacamole credentials.** See `docs/AGENT_HANDOFF.md` for integration milestones.
+
+## Known limitations / production blockers
+
+- No device or connection persistence, server-side per-device RBAC, real protocol sessions, or centralized audit viewer; the dashboard is still a mockup.
+- No backup codes, password reset, account administration UI, account recovery, email verification, migrations, or session revocation dashboard.
+- TOTP seed is stored in plaintext in PostgreSQL; encrypt it with a separately managed key before production.
+- In-memory rate-limit storage is per-process and unsuitable for multiple replicas; use Redis or an equivalent shared store.
+- Cookie session invalidation across devices and full account lockout policy are not implemented.
+- Authenticated OIDC users are matched only to pre-bound subjects under the single configured issuer. Validate provider MFA claims and account lifecycle requirements before enterprise use.
+- Legacy mockup uses localStorage for Guacamole URLs and ID mappings; these are not secrets, but production mappings must be server-managed and authorized.
+- CSP currently permits inline script/styles to preserve the original mockup; migrate to external assets and strict nonce/hash CSP.
+- Flask `create_all` is a starter convenience; introduce Alembic migrations.
+- Security, integration, and deployment tests must pass before operational access.
+
+See `docs/AGENT_HANDOFF.md` for acceptance criteria and Day 2 boundaries.

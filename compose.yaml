@@ -1,0 +1,37 @@
+services:
+  nexus:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      NEXUS_ENV: production
+      NEXUS_SECRET_KEY: ${NEXUS_SECRET_KEY:?Generate a persistent secret}
+      NEXUS_SECURE_COOKIES: ${NEXUS_SECURE_COOKIES:-1}
+      DATABASE_URL: postgresql+psycopg://nexus:${POSTGRES_PASSWORD:?Set database password}@db:5432/nexus
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [internal]
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set database password}
+      POSTGRES_DB: nexus
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexus -d nexus"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [internal]
+networks:
+  internal:
+    driver: bridge
+volumes:
+  postgres_data:
