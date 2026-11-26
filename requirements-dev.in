@@ -1,0 +1,8 @@
+# CI and local test/lint/scan tooling. Lock with:
+#   pip-compile --generate-hashes -c requirements.lock requirements-dev.in
+# (pip-tools itself is installed ad hoc to regenerate the lock, not CI runtime.)
+-c requirements.lock
+pytest==8.4.2
+ruff==0.17.6
+bandit==1.9.4
+pip-audit==2.10.1

@@ -6,12 +6,20 @@
 
 1. Copy `.env.example` to `.env`; generate unique random values for `NEXUS_SECRET_KEY` and `POSTGRES_PASSWORD`.
 2. For loopback-only HTTP development set `NEXUS_SECURE_COOKIES=0`. **Never use this in production.**
-3. Run `docker compose up --build -d`.
+3. Run `docker compose up --build -d`. The container entrypoint applies Alembic migrations before gunicorn starts.
 4. Run `docker compose exec -it nexus flask --app app.main create-user` and enter email, role and a strong password.
 5. Open `http://127.0.0.1:8080`, sign in and enroll TOTP.
 6. Shut down with `docker compose down` (do not use `-v` unless you intend to delete database data).
 
 The Docker app is bound to localhost by default; put a properly configured TLS reverse proxy in front of it before any network deployment. **Do not expose this development build to the internet.**
+
+## Migrations, dependency lock, and CI
+
+- Schema changes are versioned with Alembic via Flask-Migrate. Apply with `docker compose exec nexus flask db upgrade`; the container entrypoint also runs `flask db upgrade` on start.
+- A database created by the old `create_all()` scaffold has no `alembic_version` table. Mark the baseline once: `docker compose run --rm -e NEXUS_DB_STAMP_BASELINE=1 nexus flask db upgrade`. For a fresh database, just `docker compose up`.
+- Runtime dependencies live in `requirements.in` and are hash-locked in `requirements.lock`. Rebuild the lock with `pip-compile --generate-hashes requirements.in` after installing pip-tools; `requirements-dev.in`/`requirements-dev.lock` cover CI tooling.
+- The Docker build installs with `pip install --require-hashes -r requirements.lock`, runs as the unprivileged `nexus` user, and defines a `/healthz` HEALTHCHECK (also set in `compose.yaml`).
+- `.github/workflows/ci.yml` runs Ruff, Bandit, pytest, pip-audit, a Docker build, a container healthcheck smoke test, and a Trivy image scan that fails on fixable HIGH/CRITICAL findings.
 
 ## OIDC (development integration)
 
@@ -24,14 +32,14 @@ The `guacamole/` directory contains the prior gateway setup notes and compose co
 ## Known limitations / production blockers
 
 - No device or connection persistence, server-side per-device RBAC, real protocol sessions, or centralized audit viewer; the dashboard is still a mockup.
-- No backup codes, password reset, account administration UI, account recovery, email verification, migrations, or session revocation dashboard.
+- No backup codes, password reset, account administration UI, account recovery, email verification, or session revocation dashboard.
 - TOTP seed is stored in plaintext in PostgreSQL; encrypt it with a separately managed key before production.
 - In-memory rate-limit storage is per-process and unsuitable for multiple replicas; use Redis or an equivalent shared store.
 - Cookie session invalidation across devices and full account lockout policy are not implemented.
 - Authenticated OIDC users are matched only to pre-bound subjects under the single configured issuer. Validate provider MFA claims and account lifecycle requirements before enterprise use.
 - Legacy mockup uses localStorage for Guacamole URLs and ID mappings; these are not secrets, but production mappings must be server-managed and authorized.
 - CSP currently permits inline script/styles to preserve the original mockup; migrate to external assets and strict nonce/hash CSP.
-- Flask `create_all` is a starter convenience; introduce Alembic migrations.
+- Alembic baseline migration is present; keep every future schema change in `migrations/versions/`.
 - Security, integration, and deployment tests must pass before operational access.
 
 See `docs/AGENT_HANDOFF.md` for acceptance criteria and Day 2 boundaries.

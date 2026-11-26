@@ -3,7 +3,6 @@ import os
 import secrets
 from datetime import datetime, timezone
 from functools import wraps
-from urllib.parse import urlparse
 
 import pyotp
 from argon2 import PasswordHasher
@@ -12,9 +11,9 @@ from authlib.integrations.flask_client import OAuth
 from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf.csrf import CSRFProtect
-from sqlalchemy import func
 
 app = Flask(__name__)
 app.config.update(
@@ -30,6 +29,7 @@ app.config.update(
 if os.environ.get('NEXUS_ENV') == 'production' and not os.environ.get('NEXUS_SECRET_KEY'):
     raise RuntimeError('NEXUS_SECRET_KEY required in production')
 db = SQLAlchemy(app)
+migrate = Migrate(app, db)
 csrf = CSRFProtect(app)
 limiter = Limiter(get_remote_address, app=app, default_limits=['120 per minute'], storage_uri=os.environ.get('RATELIMIT_STORAGE_URI', 'memory://'))
 ph = PasswordHasher()
@@ -55,9 +55,6 @@ class Audit(db.Model):
     user_id = db.Column(db.Integer, nullable=True)
     event = db.Column(db.String(80), nullable=False)
     timestamp = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-
-with app.app_context():
-    db.create_all()  # Starter only: replace with versioned migrations before production.
 
 def log(event, user_id=None):
     db.session.add(Audit(event=event, user_id=user_id))

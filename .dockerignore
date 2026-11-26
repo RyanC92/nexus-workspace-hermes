@@ -1,6 +1,10 @@
 .env
 .git
+.github
 __pycache__
 *.pyc
 *.sqlite
 *.zip
+tests
+docs
+guacamole

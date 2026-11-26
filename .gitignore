@@ -23,6 +23,13 @@ Thumbs.db
 .idea/
 .vscode/
 
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
 # Build artifacts
 dist/
 build/
