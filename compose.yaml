@@ -34,6 +34,12 @@ services:
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      # Optional native Guacamole gateway. Empty values leave RDP disabled
+      # with a 503 from /api/devices/<id>/rdp-launch.
+      GUAC_API_URL: ${GUAC_API_URL:-}
+      GUAC_ADMIN_USER: ${GUAC_ADMIN_USER:-}
+      GUAC_ADMIN_PASS: ${GUAC_ADMIN_PASS:-}
+      GUAC_TOKEN_TTL: ${GUAC_TOKEN_TTL:-60}
     # UID 10001 is the nexus user created in the Dockerfile.
     user: "10001"
     read_only: true
@@ -154,6 +160,14 @@ services:
     security_opt:
       - no-new-privileges:true
     networks: [backend]
+
+# Optional native Guacamole wiring (commented; the default stack is unchanged):
+#   docker network create nexus_guac
+#   docker network connect nexus_guac nexus
+#   docker network connect nexus_guac guacamole-guacamole-1
+# Then set GUAC_API_URL=http://guacamole:8080/guacamole in .env and attach the
+# guacamole service to nexus_guac in guacamole/compose.yaml. Do not publish the
+# Guacamole port publicly. See docs/GUACAMOLE_NATIVE.md.
 
 networks:
   frontend:
