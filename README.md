@@ -1,6 +1,6 @@
 # Nexus Workspace
 
-**Status: development starter, NOT production ready.** This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. The workspace, device counts, terminal, SSH/VNC/RustDesk sessions, and audit UI are **synthetic**. RDP opens an independently configured Guacamole gateway; it is **not** embedded and not authorized through NEXUS RBAC.
+**Status: development starter, NOT production ready.** This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API; terminal, SSH/VNC/RustDesk sessions, and the audit panel remain **simulated**. The dashboard shows sample fleet data only when the database is empty, and labels it **Demo**. RDP opens an independently configured Guacamole gateway; it is **not** embedded and not authorized through NEXUS RBAC.
 
 ## Local start
 
@@ -28,6 +28,18 @@ The Docker app is bound to localhost by default; put a properly configured TLS r
 
 Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and configure the provider callback URL `https://YOUR_HOST/oidc/callback`. An admin must create the local user and bind the **verified issuer + subject pair** with `docker compose exec -it nexus flask --app app.main bind-oidc`. Login matches both values; the subject alone is never trusted. OIDC users also perform NEXUS TOTP. No JIT provisioning, group claims, SCIM or automatic account linking (including by email) is enabled.
 
+## Device inventory API
+
+All routes require an authenticated session with the matching RBAC permission and never trust browser-supplied ownership.
+
+- `GET /api/devices` lists visible devices. Optional filters: `q` (name/host/notes/tag substring), `protocol` (`ssh`, `rdp`, `vnc`, `rustdesk`), `tag` (exact, case-insensitive), `folder` (integer id), `favorite=1|0` (current user).
+- `POST /api/devices` and `PATCH|PUT /api/devices/<id>` accept `name`, `protocol`, `host`, `folder_id`, `tags` (array or comma-separated string) and `notes`. Every supplied host is checked by `validate_device_host`; rejected hosts are audited.
+- `POST|DELETE /api/devices/<id>/favorite` toggles the current user's favorite. `GET /api/devices/<id>` includes `tags`, `notes`, `last_seen` and `favorite`.
+- `GET|POST /api/devices/<id>/shares` and `DELETE /api/devices/<id>/shares/<user_id>` manage direct shares (`read`/`control`); only the owner, an admin or an owner-role account may manage them.
+- `GET|POST /api/folders/<id>/shares` and `DELETE /api/folders/<id>/shares/<user_id>` share a folder; contained devices inherit `read`/`control` access.
+
+Auditors can read and search the full inventory but cannot write devices, favorites or shares.
+
 ## Guacamole RDP
 
 The `guacamole/` directory contains the prior gateway setup notes and compose configuration. Deploy and initialize it independently, create RDP connections in Guacamole, then use the NEXUS Settings page to set the Guacamole URL and endpoint ID mappings. **NEXUS does not proxy the RDP stream or manage Guacamole credentials.** See `docs/AGENT_HANDOFF.md` for integration milestones.
@@ -46,7 +58,7 @@ procedure, disaster recovery and volume-snapshot notes are in `docs/BACKUP.md`.
 
 ## Known limitations / production blockers
 
-- No device or connection persistence, server-side per-device RBAC, real protocol sessions, or centralized audit viewer; the dashboard is still a mockup.
+- Device inventory persistence, tagging, favorites and owner/folder sharing are implemented and authorized server-side. Real protocol sessions, a centralized audit viewer and credential brokering are still missing; the dashboard activity/session panels remain simulated.
 - No backup codes, password reset, account administration UI, account recovery, email verification, or session revocation dashboard.
 - TOTP seeds are encrypted at rest with `NEXUS_TOTP_KEY` (Fernet envelope encryption). Rotate keys by prepending the new key to the comma-separated value; old keys remain valid for decryption. Recovery codes are hashed, single-use and shown once.
 - Existing plaintext TOTP seeds are cleared by migration `0002_authz_lifecycle`, so affected users must re-enroll.

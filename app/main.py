@@ -35,7 +35,7 @@ from flask_limiter.util import get_remote_address
 from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf.csrf import CSRFProtect
-from sqlalchemy import or_, select
+from sqlalchemy import and_, func, or_, select
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from app.netguard import validate_device_host
@@ -127,6 +127,10 @@ ROLE_PERMISSIONS = {
     'auditor': frozenset({'workspace:use', 'account:self', 'device:read', 'audit:read'}),
 }
 SHARE_PERMISSIONS = ('read', 'control')
+DEVICE_PROTOCOLS = ('ssh', 'rdp', 'vnc', 'rustdesk')
+MAX_TAGS_PER_DEVICE = 20
+MAX_TAG_LENGTH = 64
+MAX_NOTES_LENGTH = 2000
 
 
 def _utcnow():
@@ -180,6 +184,8 @@ class DeviceFolder(db.Model):
     owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
 
+    shares = db.relationship('FolderShare', cascade='all, delete-orphan', backref='folder', lazy='selectin')
+
 
 class Device(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -188,14 +194,46 @@ class Device(db.Model):
     host = db.Column(db.String(255), nullable=True)
     owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     folder_id = db.Column(db.Integer, db.ForeignKey('device_folder.id'), nullable=True, index=True)
+    notes = db.Column(db.Text, nullable=True)
+    last_seen = db.Column(db.DateTime(timezone=True), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
     updated_at = db.Column(db.DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    tags = db.relationship('DeviceTag', cascade='all, delete-orphan', backref='device',
+                           lazy='selectin', order_by='DeviceTag.tag')
+    favorites = db.relationship('DeviceFavorite', cascade='all, delete-orphan', backref='device',
+                                lazy='selectin')
 
 
 class DeviceShare(db.Model):
     __table_args__ = (db.UniqueConstraint('device_id', 'user_id', name='uq_device_share_device_user'),)
     id = db.Column(db.Integer, primary_key=True)
     device_id = db.Column(db.Integer, db.ForeignKey('device.id'), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    permission = db.Column(db.String(20), nullable=False, default='read')
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+
+
+class DeviceTag(db.Model):
+    __table_args__ = (db.UniqueConstraint('device_id', 'tag', name='uq_device_tag_device_tag'),)
+    id = db.Column(db.Integer, primary_key=True)
+    device_id = db.Column(db.Integer, db.ForeignKey('device.id'), nullable=False, index=True)
+    tag = db.Column(db.String(MAX_TAG_LENGTH), nullable=False, index=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+
+
+class DeviceFavorite(db.Model):
+    __table_args__ = (db.UniqueConstraint('user_id', 'device_id', name='uq_device_favorite_user_device'),)
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    device_id = db.Column(db.Integer, db.ForeignKey('device.id'), nullable=False, index=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
+
+
+class FolderShare(db.Model):
+    __table_args__ = (db.UniqueConstraint('folder_id', 'user_id', name='uq_folder_share_folder_user'),)
+    id = db.Column(db.Integer, primary_key=True)
+    folder_id = db.Column(db.Integer, db.ForeignKey('device_folder.id'), nullable=False, index=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     permission = db.Column(db.String(20), nullable=False, default='read')
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
@@ -380,14 +418,32 @@ def _shared_device_query(user_id):
     return select(DeviceShare.device_id).where(DeviceShare.user_id == user_id)
 
 
+def _shared_folder_query(user_id):
+    return select(FolderShare.folder_id).where(FolderShare.user_id == user_id)
+
+
 def visible_devices(user):
+    """Devices the session may read.
+
+    owner/admin/auditor see the whole inventory. Everyone else sees devices
+    they own, devices shared with them directly, and devices inside a folder
+    shared with them. This is the single source of truth for list/search.
+    """
     if user.role in ('owner', 'admin', 'auditor'):
         return Device.query
-    return Device.query.filter(or_(Device.owner_id == user.id, Device.id.in_(_shared_device_query(user.id))))
+    return Device.query.filter(or_(
+        Device.owner_id == user.id,
+        Device.id.in_(_shared_device_query(user.id)),
+        and_(Device.folder_id.isnot(None), Device.folder_id.in_(_shared_folder_query(user.id))),
+    ))
 
 
 def can_manage_device(user, device):
     return user.role in ('owner', 'admin') or device.owner_id == user.id
+
+
+def can_manage_folder(user, folder):
+    return user.role in ('owner', 'admin') or folder.owner_id == user.id
 
 
 def can_access_device(user, device, permission='read'):
@@ -397,23 +453,112 @@ def can_access_device(user, device, permission='read'):
         return True
     if permission == 'read' and user.role == 'auditor':
         return True
-    share = DeviceShare.query.filter_by(device_id=device.id, user_id=user.id).first()
-    if not share:
-        return False
+    direct = DeviceShare.query.filter_by(device_id=device.id, user_id=user.id).first()
+    folder = None
+    if device.folder_id is not None:
+        folder = FolderShare.query.filter_by(folder_id=device.folder_id, user_id=user.id).first()
     if permission == 'read':
-        return True
-    return permission == 'control' and share.permission == 'control'
+        return bool(direct or folder)
+    return any(share.permission == 'control' for share in (direct, folder) if share)
 
 
-def _device_json(device):
-    return {
+def _favorite_ids(user_id):
+    return {row.device_id for row in DeviceFavorite.query.filter_by(user_id=user_id).all()}
+
+
+def _device_json(device, favorite_ids=None):
+    payload = {
         'id': device.id,
         'name': device.name,
         'protocol': device.protocol,
         'host': device.host,
         'owner_id': device.owner_id,
         'folder_id': device.folder_id,
+        'notes': device.notes,
+        'tags': [tag.tag for tag in device.tags],
+        'last_seen': _as_utc(device.last_seen).isoformat() if device.last_seen else None,
     }
+    if favorite_ids is not None:
+        payload['favorite'] = device.id in favorite_ids
+    return payload
+
+
+def _parse_protocol(raw, default='ssh'):
+    value = _normalize_protocol(raw) if raw is not None else default
+    if not value:
+        value = default
+    if value not in DEVICE_PROTOCOLS:
+        return None, 'protocol must be one of ' + ', '.join(DEVICE_PROTOCOLS)
+    return value, None
+
+
+def _normalize_protocol(raw):
+    return str(raw or '').strip().lower()
+
+
+def _normalize_tag(raw):
+    return ' '.join(str(raw or '').strip().lower().split())
+
+
+def _parse_tags(raw):
+    """Accept a JSON array, a comma-separated string, or null."""
+    if raw is None:
+        return [], None
+    if isinstance(raw, str):
+        values = raw.split(',')
+    elif isinstance(raw, (list, tuple)):
+        values = []
+        for item in raw:
+            if not isinstance(item, str):
+                return None, 'tags must be strings'
+            values.extend(item.split(','))
+    else:
+        return None, 'tags must be a list or comma-separated string'
+    tags, seen = [], set()
+    for value in values:
+        tag = _normalize_tag(value)
+        if not tag:
+            continue
+        if len(tag) > MAX_TAG_LENGTH:
+            return None, f'tags must be at most {MAX_TAG_LENGTH} characters'
+        if tag not in seen:
+            seen.add(tag)
+            tags.append(tag)
+    if len(tags) > MAX_TAGS_PER_DEVICE:
+        return None, f'at most {MAX_TAGS_PER_DEVICE} tags are allowed'
+    return tags, None
+
+
+def _parse_notes(raw):
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str):
+        return None, 'notes must be a string'
+    notes = raw.strip()
+    if len(notes) > MAX_NOTES_LENGTH:
+        return None, f'notes must be at most {MAX_NOTES_LENGTH} characters'
+    return notes or None, None
+
+
+def _replace_tags(device, tags):
+    """Reconcile tag rows in place so an unchanged tag is never deleted then
+    re-inserted in the same flush (which would trip the unique constraint)."""
+    existing = {tag.tag: tag for tag in list(device.tags)}
+    wanted = set(tags)
+    for tag in list(device.tags):
+        if tag.tag not in wanted:
+            device.tags.remove(tag)
+    for tag in tags:
+        if tag not in existing:
+            device.tags.append(DeviceTag(tag=tag))
+
+
+def _like_escape(value):
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+def _is_truthy(value):
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
 def _json_body():
@@ -638,8 +783,57 @@ def logout_all():
 @app.get('/api/devices')
 @require_permission('device:read')
 def list_devices():
+    """Inventory search. Filters compose and always run inside visible_devices()."""
     user = current_user()
-    return jsonify({'devices': [_device_json(d) for d in visible_devices(user).order_by(Device.id).all()]})
+    query = visible_devices(user)
+
+    q = (request.args.get('q') or '').strip()
+    if q:
+        if len(q) > 200:
+            return _api_error('q is too long')
+        pattern = '%' + _like_escape(q.lower()) + '%'
+        tag_ids = select(DeviceTag.device_id).where(func.lower(DeviceTag.tag).like(pattern, escape='\\'))
+        query = query.filter(or_(
+            func.lower(Device.name).like(pattern, escape='\\'),
+            func.lower(func.coalesce(Device.host, '')).like(pattern, escape='\\'),
+            func.lower(func.coalesce(Device.notes, '')).like(pattern, escape='\\'),
+            Device.id.in_(tag_ids),
+        ))
+
+    raw_protocol = request.args.get('protocol')
+    if raw_protocol is not None:
+        protocol, error = _parse_protocol(raw_protocol)
+        if error:
+            return _api_error(error)
+        query = query.filter(Device.protocol == protocol)
+
+    raw_tag = request.args.get('tag')
+    if raw_tag is not None and raw_tag.strip():
+        tag = _normalize_tag(raw_tag)
+        if len(tag) > MAX_TAG_LENGTH:
+            return _api_error(f'tag must be at most {MAX_TAG_LENGTH} characters')
+        query = query.filter(Device.id.in_(select(DeviceTag.device_id).where(DeviceTag.tag == tag)))
+
+    raw_folder = request.args.get('folder')
+    if raw_folder is not None and raw_folder.strip():
+        try:
+            folder_id = int(raw_folder)
+        except (TypeError, ValueError):
+            return _api_error('folder must be an integer')
+        query = query.filter(Device.folder_id == folder_id)
+
+    raw_favorite = request.args.get('favorite')
+    if raw_favorite is not None and raw_favorite.strip():
+        favorite_ids = select(DeviceFavorite.device_id).where(DeviceFavorite.user_id == user.id)
+        if _is_truthy(raw_favorite):
+            query = query.filter(Device.id.in_(favorite_ids))
+        elif raw_favorite.strip().lower() in ('0', 'false', 'no', 'off'):
+            query = query.filter(~Device.id.in_(favorite_ids))
+        else:
+            return _api_error('favorite must be 0 or 1')
+
+    favorites = _favorite_ids(user.id)
+    return jsonify({'devices': [_device_json(d, favorites) for d in query.order_by(Device.id).all()]})
 
 
 @app.post('/api/devices')
@@ -647,10 +841,19 @@ def list_devices():
 def create_device():
     user = current_user()
     body = _json_body()
-    name = (body.get('name') or '').strip()
+    raw_name = body.get('name')
+    name = raw_name.strip() if isinstance(raw_name, str) else ''
     if not name:
         return _api_error('name is required')
-    protocol = (body.get('protocol') or 'ssh').strip().lower()
+    protocol, error = _parse_protocol(body.get('protocol'), 'ssh')
+    if error:
+        return _api_error(error)
+    tags, error = _parse_tags(body.get('tags'))
+    if error:
+        return _api_error(error)
+    notes, error = _parse_notes(body.get('notes'))
+    if error:
+        return _api_error(error)
     folder_id = body.get('folder_id')
     if folder_id is not None:
         try:
@@ -658,7 +861,7 @@ def create_device():
         except (TypeError, ValueError):
             return _api_error('folder_id must be an integer')
         folder = db.session.get(DeviceFolder, folder_id)
-        if not folder or (folder.owner_id != user.id and user.role not in ('owner', 'admin')):
+        if not folder or not can_manage_folder(user, folder):
             return _api_error('folder not found or not owned by you', 403)
     host = (body.get('host') or '').strip() or None
     if host:
@@ -667,23 +870,12 @@ def create_device():
             log('device_host_rejected', user.id, detail=reason)
             return _api_error('host is not permitted', 400)
     # Ownership is always derived from the authenticated session.
-    device = Device(name=name, protocol=protocol, host=host, owner_id=user.id, folder_id=folder_id)
+    device = Device(name=name, protocol=protocol, host=host, owner_id=user.id, folder_id=folder_id, notes=notes)
+    _replace_tags(device, tags)
     db.session.add(device)
     db.session.commit()
     log('device_created', user.id, detail=protocol)
-    return jsonify(_device_json(device)), 201
-
-
-@app.get('/api/devices/<int:device_id>')
-@require_permission('device:read')
-def get_device(device_id):
-    user = current_user()
-    device = db.session.get(Device, device_id)
-    if not device:
-        return _api_error('device not found', 404)
-    if not can_access_device(user, device, 'read'):
-        return _api_error('forbidden', 403)
-    return jsonify(_device_json(device))
+    return jsonify(_device_json(device, set())), 201
 
 
 @app.patch('/api/devices/<int:device_id>')
@@ -697,13 +889,30 @@ def update_device(device_id):
     if not can_manage_device(user, device):
         return _api_error('forbidden', 403)
     body = _json_body()
+    # Validate every supplied field before touching the record so a rejected
+    # value never leaves a half-applied row in the session.
+    name = None
     if 'name' in body:
-        name = (body.get('name') or '').strip()
+        raw_name = body.get('name')
+        name = raw_name.strip() if isinstance(raw_name, str) else ''
         if not name:
             return _api_error('name cannot be empty')
-        device.name = name
+    protocol = None
     if 'protocol' in body:
-        device.protocol = (body.get('protocol') or 'ssh').strip().lower()
+        protocol, error = _parse_protocol(body.get('protocol'), 'ssh')
+        if error:
+            return _api_error(error)
+    tags = None
+    if 'tags' in body:
+        tags, error = _parse_tags(body.get('tags'))
+        if error:
+            return _api_error(error)
+    notes = None
+    if 'notes' in body:
+        notes, error = _parse_notes(body.get('notes'))
+        if error:
+            return _api_error(error)
+    host = None
     if 'host' in body:
         host = (body.get('host') or '').strip() or None
         if host:
@@ -711,10 +920,20 @@ def update_device(device_id):
             if not allowed:
                 log('device_host_rejected', user.id, detail=reason)
                 return _api_error('host is not permitted', 400)
+
+    if name is not None:
+        device.name = name
+    if protocol is not None:
+        device.protocol = protocol
+    if tags is not None:
+        _replace_tags(device, tags)
+    if notes is not None:
+        device.notes = notes
+    if 'host' in body:
         device.host = host
     db.session.commit()
     log('device_updated', user.id)
-    return jsonify(_device_json(device))
+    return jsonify(_device_json(device, _favorite_ids(user.id)))
 
 
 @app.delete('/api/devices/<int:device_id>')
@@ -727,10 +946,57 @@ def delete_device(device_id):
     if not can_manage_device(user, device):
         return _api_error('forbidden', 403)
     DeviceShare.query.filter_by(device_id=device.id).delete()
+    DeviceFavorite.query.filter_by(device_id=device.id).delete()
+    DeviceTag.query.filter_by(device_id=device.id).delete()
     db.session.delete(device)
     db.session.commit()
     log('device_deleted', user.id)
     return jsonify({'status': 'ok'})
+
+
+@app.get('/api/devices/<int:device_id>')
+@require_permission('device:read')
+def get_device(device_id):
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_access_device(user, device, 'read'):
+        return _api_error('forbidden', 403)
+    return jsonify(_device_json(device, _favorite_ids(user.id)))
+
+
+@app.post('/api/devices/<int:device_id>/favorite')
+@require_permission('device:write')
+def favorite_device(device_id):
+    """Favorites are personal, but auditors stay strictly read-only."""
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_access_device(user, device, 'read'):
+        return _api_error('forbidden', 403)
+    existing = DeviceFavorite.query.filter_by(user_id=user.id, device_id=device.id).first()
+    if not existing:
+        db.session.add(DeviceFavorite(user_id=user.id, device_id=device.id))
+        db.session.commit()
+        log('device_favorited', user.id)
+    return jsonify({'status': 'ok', 'favorite': True})
+
+
+@app.delete('/api/devices/<int:device_id>/favorite')
+@require_permission('device:write')
+def unfavorite_device(device_id):
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_access_device(user, device, 'read'):
+        return _api_error('forbidden', 403)
+    DeviceFavorite.query.filter_by(user_id=user.id, device_id=device.id).delete()
+    db.session.commit()
+    log('device_unfavorited', user.id)
+    return jsonify({'status': 'ok', 'favorite': False})
 
 
 @app.get('/api/devices/<int:device_id>/shares')
@@ -764,6 +1030,10 @@ def share_device(device_id):
     permission = (body.get('permission') or 'read').strip().lower()
     if not target or not target.active:
         return _api_error('target user not found or disabled', 404)
+    if target.id == user.id:
+        return _api_error('cannot share a device with yourself')
+    if target.id == device.owner_id:
+        return _api_error('the device owner already has full access')
     if permission not in SHARE_PERMISSIONS:
         return _api_error('permission must be read or control')
     if permission == 'control' and not has_permission(user, 'device:control'):
@@ -778,11 +1048,35 @@ def share_device(device_id):
     return jsonify({'status': 'ok', 'user_id': target.id, 'permission': permission})
 
 
+@app.delete('/api/devices/<int:device_id>/shares/<int:user_id>')
+@require_permission('device:share')
+def unshare_device(device_id, user_id):
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if not device:
+        return _api_error('device not found', 404)
+    if not can_manage_device(user, device):
+        return _api_error('forbidden', 403)
+    share = DeviceShare.query.filter_by(device_id=device.id, user_id=user_id).first()
+    if not share:
+        return _api_error('share not found', 404)
+    db.session.delete(share)
+    db.session.commit()
+    log('device_unshared', user.id)
+    return jsonify({'status': 'ok', 'user_id': user_id})
+
+
 @app.get('/api/folders')
 @require_permission('device:read')
 def list_folders():
     user = current_user()
-    query = DeviceFolder.query if user.role in ('owner', 'admin') else DeviceFolder.query.filter_by(owner_id=user.id)
+    if user.role in ('owner', 'admin'):
+        query = DeviceFolder.query
+    else:
+        query = DeviceFolder.query.filter(or_(
+            DeviceFolder.owner_id == user.id,
+            DeviceFolder.id.in_(_shared_folder_query(user.id)),
+        ))
     return jsonify({'folders': [{'id': f.id, 'name': f.name, 'owner_id': f.owner_id} for f in query.order_by(DeviceFolder.id)]})
 
 
@@ -798,6 +1092,73 @@ def create_folder():
     db.session.commit()
     log('folder_created', user.id)
     return jsonify({'id': folder.id, 'name': folder.name, 'owner_id': folder.owner_id}), 201
+
+
+@app.get('/api/folders/<int:folder_id>/shares')
+@require_permission('device:read')
+def list_folder_shares(folder_id):
+    user = current_user()
+    folder = db.session.get(DeviceFolder, folder_id)
+    if not folder:
+        return _api_error('folder not found', 404)
+    if not can_manage_folder(user, folder):
+        return _api_error('forbidden', 403)
+    shares = FolderShare.query.filter_by(folder_id=folder.id).all()
+    return jsonify({'shares': [{'user_id': s.user_id, 'permission': s.permission} for s in shares]})
+
+
+@app.post('/api/folders/<int:folder_id>/shares')
+@require_permission('device:share')
+def share_folder(folder_id):
+    user = current_user()
+    folder = db.session.get(DeviceFolder, folder_id)
+    if not folder:
+        return _api_error('folder not found', 404)
+    if not can_manage_folder(user, folder):
+        return _api_error('forbidden', 403)
+    body = _json_body()
+    try:
+        target_id = int(body.get('user_id'))
+    except (TypeError, ValueError):
+        return _api_error('user_id must be an integer')
+    target = db.session.get(User, target_id)
+    permission = (body.get('permission') or 'read').strip().lower()
+    if not target or not target.active:
+        return _api_error('target user not found or disabled', 404)
+    if target.id == user.id:
+        return _api_error('cannot share a folder with yourself')
+    if target.id == folder.owner_id:
+        return _api_error('the folder owner already has full access')
+    if permission not in SHARE_PERMISSIONS:
+        return _api_error('permission must be read or control')
+    if permission == 'control' and not has_permission(user, 'device:control'):
+        return _api_error('forbidden', 403)
+    share = FolderShare.query.filter_by(folder_id=folder.id, user_id=target.id).first()
+    if share:
+        share.permission = permission
+    else:
+        db.session.add(FolderShare(folder_id=folder.id, user_id=target.id, permission=permission))
+    db.session.commit()
+    log('folder_shared', user.id, detail=permission)
+    return jsonify({'status': 'ok', 'user_id': target.id, 'permission': permission})
+
+
+@app.delete('/api/folders/<int:folder_id>/shares/<int:user_id>')
+@require_permission('device:share')
+def unshare_folder(folder_id, user_id):
+    user = current_user()
+    folder = db.session.get(DeviceFolder, folder_id)
+    if not folder:
+        return _api_error('folder not found', 404)
+    if not can_manage_folder(user, folder):
+        return _api_error('forbidden', 403)
+    share = FolderShare.query.filter_by(folder_id=folder.id, user_id=user_id).first()
+    if not share:
+        return _api_error('share not found', 404)
+    db.session.delete(share)
+    db.session.commit()
+    log('folder_unshared', user.id)
+    return jsonify({'status': 'ok', 'user_id': user_id})
 
 
 # --- administration ---------------------------------------------------------------
