@@ -125,7 +125,7 @@ See `docs/SECRETS.md` for generation, rotation and CI checks. Minimum values:
 | REDIS_PASSWORD | required, >= 24 chars, URL-safe; also embedded in the limiter URI |
 | NEXUS_SECURE_COOKIES | must be 1 in production |
 | DATABASE_URL | PostgreSQL with a password >= 24 chars; SQLite is rejected |
-| RATELIMIT_STORAGE_URI | Redis with a password; `memory://` is rejected |
+| RATELIMIT_STORAGE_URI (or REDIS_URL) | Redis with a password; an unset value defaults to `memory://` outside production, and production rejects `memory://` |
 | TRUSTED_PROXIES | exact proxy hop count; 0 trusts no forwarded headers |
 | NEXUS_ALLOWED_HOSTS | optional comma-separated exact names or CIDRs |
 

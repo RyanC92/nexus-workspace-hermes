@@ -106,6 +106,7 @@ jobs:
             -e NEXUS_TOTP_KEY=dhF4s-708CUD3US2Hs8aN2VSJzDkRJQOF6Epx9GLkNc= \
             -e NEXUS_SECURE_COOKIES=0 \
             -e DATABASE_URL=sqlite:////tmp/nexus-ci.sqlite \
+            -e RATELIMIT_STORAGE_URI=memory:// \
             nexus-workspace:ci
 
       - name: Wait for /healthz

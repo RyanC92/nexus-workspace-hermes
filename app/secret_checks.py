@@ -112,26 +112,26 @@ def _validate_database(errors, url, required=True):
 def _validate_limiter(errors, uri, required=True):
     if not uri:
         if required:
-            errors.append("RATELIMIT_STORAGE_URI is required")
+            errors.append("RATELIMIT_STORAGE_URI or REDIS_URL is required")
         return
     try:
         scheme = urlsplit(uri).scheme.lower()
     except ValueError:
-        errors.append("RATELIMIT_STORAGE_URI is not a valid URL")
+        errors.append("RATELIMIT_STORAGE_URI/REDIS_URL is not a valid URL")
         return
     if scheme == "memory":
-        errors.append("RATELIMIT_STORAGE_URI must not use memory:// in production")
+        errors.append("RATELIMIT_STORAGE_URI/REDIS_URL must not use memory:// in production")
         return
     if scheme not in ("redis", "rediss"):
-        errors.append("RATELIMIT_STORAGE_URI must use Redis in production")
+        errors.append("RATELIMIT_STORAGE_URI/REDIS_URL must use Redis in production")
         return
     password = _url_password(uri)
     if not password:
-        errors.append("RATELIMIT_STORAGE_URI must include the Redis password")
+        errors.append("RATELIMIT_STORAGE_URI/REDIS_URL must include the Redis password")
     elif len(password) < MIN_PASSWORD_LENGTH:
-        errors.append(f"RATELIMIT_STORAGE_URI password must be at least {MIN_PASSWORD_LENGTH} characters")
+        errors.append(f"RATELIMIT_STORAGE_URI/REDIS_URL password must be at least {MIN_PASSWORD_LENGTH} characters")
     elif _has_placeholder(password):
-        errors.append("RATELIMIT_STORAGE_URI password still contains a placeholder value")
+        errors.append("RATELIMIT_STORAGE_URI/REDIS_URL password still contains a placeholder value")
 
 
 def _validate_named_password(errors, name, value):
@@ -157,7 +157,8 @@ def validate_secrets(environ=None, *, require_named_passwords=False, require_url
     _check_length(errors, "NEXUS_SECRET_KEY", _clean(env, "NEXUS_SECRET_KEY"), MIN_SECRET_LENGTH)
     _validate_fernet(errors, _clean(env, "NEXUS_TOTP_KEY"))
     _validate_database(errors, _clean(env, "DATABASE_URL"), require_urls)
-    _validate_limiter(errors, _clean(env, "RATELIMIT_STORAGE_URI"), require_urls)
+    limiter_uri = _clean(env, "RATELIMIT_STORAGE_URI") or _clean(env, "REDIS_URL")
+    _validate_limiter(errors, limiter_uri, require_urls)
     _validate_named_password(errors, "POSTGRES_PASSWORD", _clean(env, "POSTGRES_PASSWORD"))
     _validate_named_password(errors, "REDIS_PASSWORD", _clean(env, "REDIS_PASSWORD"))
 

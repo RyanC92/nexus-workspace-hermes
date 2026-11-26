@@ -50,8 +50,8 @@ exists and aborts startup when:
 - `NEXUS_TOTP_KEY` is missing, malformed, or a placeholder;
 - `DATABASE_URL` is missing, SQLite, lacks a password, or has a password
   shorter than 24 characters;
-- `RATELIMIT_STORAGE_URI` is missing, `memory://`, not Redis, or lacks a
-  password shorter than 24 characters;
+- `RATELIMIT_STORAGE_URI`/`REDIS_URL` is missing, `memory://`, not Redis, or
+  lacks a password shorter than 24 characters;
 - `POSTGRES_PASSWORD` or `REDIS_PASSWORD` is set but weak or not URL-safe.
 
 Error messages name the variable and the rule, never the value. A missing or

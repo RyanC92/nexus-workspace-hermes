@@ -65,12 +65,19 @@ def trusted_proxy_hops():
 
 
 def resolve_ratelimit_storage_uri():
-    """Shared rate-limit backend; production refuses in-process counters."""
-    uri = (os.environ.get('RATELIMIT_STORAGE_URI') or 'redis://redis:6379/0').strip()
+    """Shared rate-limit backend.
+
+    Outside production an unset backend falls back to in-process counters so a
+    single container (or a development shell) never tries to reach Redis. In
+    production the same fallback is refused at startup, so a missing or
+    memory-only backend fails closed instead of silently using per-process
+    counters.
+    """
+    uri = (os.environ.get('RATELIMIT_STORAGE_URI') or os.environ.get('REDIS_URL') or 'memory://').strip()
     if not uri:
-        uri = 'redis://redis:6379/0'
+        uri = 'memory://'
     if os.environ.get('NEXUS_ENV') == 'production' and uri.startswith('memory://'):
-        raise RuntimeError('RATELIMIT_STORAGE_URI must be a shared backend in production; memory:// is not allowed')
+        raise RuntimeError('RATELIMIT_STORAGE_URI/REDIS_URL must be a shared backend in production; memory:// is not allowed')
     return uri
 
 
@@ -430,7 +437,9 @@ def headers(response):
 
 
 @app.get('/healthz')
+@limiter.exempt
 def health():
+    # Liveness must never depend on Redis or on request counters.
     return {'status': 'ok'}
 
 
