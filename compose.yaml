@@ -9,6 +9,13 @@ services:
       NEXUS_SECRET_KEY: ${NEXUS_SECRET_KEY:?Generate a persistent secret}
       NEXUS_TOTP_KEY: ${NEXUS_TOTP_KEY:?Generate a persistent Fernet key}
       NEXUS_SECURE_COOKIES: ${NEXUS_SECURE_COOKIES:-1}
+      NEXUS_SESSION_ABSOLUTE_TIMEOUT: ${NEXUS_SESSION_ABSOLUTE_TIMEOUT:-43200}
+      # Shared limiter backend. Production refuses memory:// (fail closed).
+      RATELIMIT_STORAGE_URI: ${RATELIMIT_STORAGE_URI:-redis://redis:6379/0}
+      # Reverse-proxy hops to trust; 0 ignores X-Forwarded-* headers.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-0}
+      # Optional exact-host/CIDR allowlist for device targets.
+      NEXUS_ALLOWED_HOSTS: ${NEXUS_ALLOWED_HOSTS:-}
       DATABASE_URL: postgresql+psycopg://nexus:${POSTGRES_PASSWORD:?Set database password}@db:5432/nexus
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
@@ -16,12 +23,25 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
+    networks: [internal]
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Rate-limit counters are disposable; no disk persistence or public port.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks: [internal]
   db:
     image: postgres:17-alpine
