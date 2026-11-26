@@ -28,7 +28,9 @@ def upgrade():
         batch.add_column(sa.Column("invite_expires_at", sa.DateTime(timezone=True), nullable=True))
         batch.add_column(sa.Column("created_at", sa.DateTime(timezone=True), nullable=True))
 
-    op.execute('UPDATE "user" SET totp_secret = NULL, totp_enabled = 0 WHERE totp_secret IS NOT NULL')
+    # Use the SQL boolean literal; PostgreSQL rejects an integer assignment to
+    # a boolean column (SQLite accepts both, so tests alone missed this).
+    op.execute('UPDATE "user" SET totp_secret = NULL, totp_enabled = FALSE WHERE totp_secret IS NOT NULL')
 
     op.create_table(
         "recovery_code",

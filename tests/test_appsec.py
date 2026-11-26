@@ -280,6 +280,15 @@ def test_production_startup_guards_and_compose_backend():
 
     compose = (ROOT / 'compose.yaml').read_text()
     assert 'redis:7-alpine' in compose
-    assert 'redis://redis:6379/0' in compose
+    assert '--requirepass' in compose
     assert 'redis-cli' in compose
     assert 'TRUSTED_PROXIES' in compose
+    # Network split: only nexus is dual-homed; the backend is internal.
+    assert 'nexus_backend' in compose
+    assert 'internal: true' in compose
+    assert 'read_only: true' in compose
+    assert 'cap_drop:' in compose
+    assert 'no-new-privileges:true' in compose
+    # Only the nexus loopback port is published.
+    assert compose.count('ports:') == 1
+    assert '127.0.0.1:8080:8080' in compose

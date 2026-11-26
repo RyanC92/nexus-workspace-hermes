@@ -1,3 +1,14 @@
+# NEXUS compose stack.
+#
+# Network split:
+#   frontend - proxy <-> nexus only. Nexus also uses it for outbound OIDC.
+#   backend  - nexus <-> db/redis (and the optional backup job). Internal bridge,
+#              so PostgreSQL and Redis have no route off the host and publish no
+#              ports. Guacamole is a separate compose project on its own network.
+#
+# Only nexus publishes a port, bound to loopback. A containerized reverse proxy
+# should join nexus_frontend and the published port can then be removed; see
+# docs/TOPOLOGY.md.
 services:
   nexus:
     build: .
@@ -5,13 +16,16 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      NEXUS_ENV: production
+      # Production by default. Loopback HTTP development may set development
+      # together with NEXUS_SECURE_COOKIES=0.
+      NEXUS_ENV: ${NEXUS_ENV:-production}
       NEXUS_SECRET_KEY: ${NEXUS_SECRET_KEY:?Generate a persistent secret}
       NEXUS_TOTP_KEY: ${NEXUS_TOTP_KEY:?Generate a persistent Fernet key}
       NEXUS_SECURE_COOKIES: ${NEXUS_SECURE_COOKIES:-1}
       NEXUS_SESSION_ABSOLUTE_TIMEOUT: ${NEXUS_SESSION_ABSOLUTE_TIMEOUT:-43200}
-      # Shared limiter backend. Production refuses memory:// (fail closed).
-      RATELIMIT_STORAGE_URI: ${RATELIMIT_STORAGE_URI:-redis://redis:6379/0}
+      # Shared limiter backend. The Redis password is URL-safe by policy.
+      RATELIMIT_STORAGE_URI: redis://:${REDIS_PASSWORD:?Set Redis password}@redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set Redis password}
       # Reverse-proxy hops to trust; 0 ignores X-Forwarded-* headers.
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-0}
       # Optional exact-host/CIDR allowlist for device targets.
@@ -20,6 +34,15 @@ services:
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+    # UID 10001 is the nexus user created in the Dockerfile.
+    user: "10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       db:
         condition: service_healthy
@@ -31,18 +54,36 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
-    networks: [internal]
+    stop_grace_period: 20s
+    networks: [frontend, backend]
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    # Rate-limit counters are disposable; no disk persistence or public port.
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # Rate-limit counters are disposable; no disk persistence, no host port,
+    # and a password even though the backend bridge is internal.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set Redis password}
+    command:
+      - sh
+      - -c
+      - exec redis-server --save "" --appendonly no --requirepass "$$REDIS_PASSWORD"
+    user: "999:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
-    networks: [internal]
+      start_period: 5s
+    networks: [backend]
+
   db:
     image: postgres:17-alpine
     restart: unless-stopped
@@ -51,14 +92,78 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set database password}
       POSTGRES_DB: nexus
     volumes: [postgres_data:/var/lib/postgresql/data]
+    # The Alpine image's postgres account is uid/gid 70. The entrypoint runs
+    # directly (no root, no gosu), and only the data volume is writable.
+    user: "70:70"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=70,gid=70,mode=1777
+      - /var/run/postgresql:rw,noexec,nosuid,size=16m,uid=70,gid=70,mode=0775
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U nexus -d nexus"]
       interval: 10s
       timeout: 5s
       retries: 5
-    networks: [internal]
+      start_period: 10s
+    networks: [backend]
+
+  # Optional daily logical backup sidecar. Start with:
+  #   docker compose --profile backup up -d backup
+  # Restore procedure: docs/BACKUP.md. The backup volume holds full database
+  # dumps and must be protected like the database itself.
+  backup:
+    image: postgres:17-alpine
+    profiles: ["backup"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: nexus
+      PGDATABASE: nexus
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set database password}
+      BACKUP_DIR: /backups
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_ONCE: ${BACKUP_ONCE:-0}
+    volumes:
+      - backups:/backups
+      - ./scripts/pg-backup.sh:/usr/local/bin/pg-backup.sh:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ "$${BACKUP_ONCE}" = "1" ]; then
+          exec /usr/local/bin/pg-backup.sh
+        fi
+        while :; do
+          /usr/local/bin/pg-backup.sh
+          sleep "$${BACKUP_INTERVAL_SECONDS}"
+        done
+    # The named volume is root-owned; the dump client needs no capability.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks: [backend]
+
 networks:
-  internal:
+  frontend:
+    name: nexus_frontend
     driver: bridge
+  backend:
+    name: nexus_backend
+    driver: bridge
+    internal: true
+
 volumes:
   postgres_data:
+  backups:

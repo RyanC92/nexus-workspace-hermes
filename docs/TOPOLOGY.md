@@ -2,60 +2,140 @@
 
 ## Processes and networks
 
-    internet
-       |  HTTPS
-    reverse proxy (optional, operator-managed)
-       |  127.0.0.1:8080
-    +---------------- internal bridge ----------------+
-    |  nexus (gunicorn, uid 10001)                    |
-    |    |-- PostgreSQL  db:5432 (no host port)       |
-    |    |-- Redis       redis:6379 (no host port)    |
-    +-------------------------------------------------+
+    client
+      |  HTTPS
+    TLS reverse proxy (host process, or a container on nexus_frontend)
+      |  nexus:8080 / 127.0.0.1:8080
+    +---------------- nexus_frontend (bridge) ----------------+
+    |  nexus (gunicorn, uid 10001)                             |
+    |    |                                                     |
+    |    +---- outbound HTTPS for OIDC discovery/token --------|--> provider
+    +----|-----------------------------------------------------+
+         |
+    +----|------------- nexus_backend (internal: true) --------+
+    |  nexus                                                   |
+    |    |-- db:5432     PostgreSQL 17, no host port            |
+    |    |-- redis:6379  Redis 7, password required, no port    |
+    |    +-- backup:5432 (optional pg_dump sidecar)             |
+    +----------------------------------------------------------+
 
-- Only nexus publishes a port, bound to 127.0.0.1 by default.
-- db and redis are reachable only on the internal bridge.
-- Guacamole/guacd is an independent stack (guacamole/compose.yaml). NEXUS does
-  not create gateway sessions and never stores RDP passwords.
+- `nexus_frontend` is the only network shared with a reverse proxy. It is a
+  normal bridge because nexus needs outbound HTTPS for OIDC. If OIDC is not
+  used, an operator may mark it internal as well.
+- `nexus_backend` is an internal bridge. PostgreSQL and Redis have no route
+  off the host and publish no ports.
+- Nexus is the only dual-homed service: it joins both networks. db, redis and
+  backup join only `nexus_backend`.
+- Only `nexus` publishes a port, bound to `127.0.0.1:8080`. Nothing in this
+  stack publishes on `0.0.0.0`.
+- Guacamole/guacd is an independent compose project on `guacamole_internal`
+  with its own volume and credentials. It shares no network or secret with
+  NEXUS. Its loopback port is `127.0.0.1:8081` to avoid the NEXUS port.
+  NEXUS does not create gateway sessions and never stores RDP passwords.
+
+### Published ports
+
+| Service | Host binding | Purpose |
+| --- | --- | --- |
+| nexus | 127.0.0.1:8080 | loopback only; the reverse proxy terminates TLS |
+| guacamole (separate stack) | 127.0.0.1:8081 | loopback only |
+| db, redis, backup | none | reachable only on nexus_backend |
+
+## Container hardening
+
+| Service | User | Root filesystem | Capabilities | Other |
+| --- | --- | --- | --- | --- |
+| nexus | 10001 (nexus) | read-only, tmpfs /tmp 64m noexec/nosuid | drop ALL | no-new-privileges, /healthz healthcheck |
+| redis | 999:1000 (redis) | read-only, tmpfs /tmp 16m noexec/nosuid | drop ALL | no-new-privileges, `requirepass`, no persistence |
+| db | 70:70 (postgres) | read-only, data volume rw, tmpfs /tmp and /var/run/postgresql | drop ALL | no-new-privileges |
+| backup | root (named volume is root-owned) | read-only, tmpfs /tmp 32m | drop ALL | no-new-privileges, backend network only, opt-in profile |
+
+The application already ran as the unprivileged `nexus` user; compose now
+states the UID explicitly and asserts the rest of the policy. Redis keeps no
+state (`--save "" --appendonly no`), so a read-only root filesystem loses
+nothing. PostgreSQL writes only to its data volume and the two tmpfs mounts.
+
+## Reverse proxy
+
+Set `TRUSTED_PROXIES` to the exact number of proxies that overwrite
+`X-Forwarded-For/Proto/Host`. With `TRUSTED_PROXIES=0` (default), Flask
+ignores all forwarded headers, so a direct client cannot spoof its address or
+scheme to evade per-IP limits or secure-cookie decisions.
+
+If exactly one proxy fronts NEXUS, set `TRUSTED_PROXIES=1`. The proxy must
+overwrite (not append to) headers it accepts from clients, and nexus must not be
+reachable directly.
+
+Host proxy: point it at `http://127.0.0.1:8080`; no compose change is needed.
+
+Containerized proxy: add a `compose.proxy.yaml` override that clears the
+nexus port publication and joins the proxy to the existing `frontend` network.
+The proxy publishes 80/443 itself and terminates TLS.
+
+    # compose.proxy.yaml
+    services:
+      nexus:
+        ports: !reset []
+      caddy:
+        image: caddy:2.10-alpine
+        restart: unless-stopped
+        ports: ["80:80", "443:443"]
+        volumes:
+          - ./Caddyfile:/etc/caddy/Caddyfile:ro
+          - caddy_data:/data
+          - caddy_config:/config
+        networks: [frontend]
+    volumes:
+      caddy_data:
+      caddy_config:
+
+    docker compose -f compose.yaml -f compose.proxy.yaml up -d
+
+    # Caddyfile
+    nexus.example.com {
+      reverse_proxy nexus:8080
+      header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+      }
+    }
+
+## Health and startup
+
+- `/healthz` returns 200 without authentication.
+- The Dockerfile defines `HEALTHCHECK` (python urllib, no curl dependency) and
+  compose defines the same probe for `nexus`.
+- `nexus` waits for `db` and `redis` to be healthy before starting; the
+  entrypoint applies Alembic migrations first.
+- Verify: `docker compose ps`, then
+  `docker inspect --format '{{.State.Health.Status}}' <container>`.
+- Production startup fails before serving if secrets are missing, too short,
+  placeholders, SQLite, or an unauthenticated/memory rate-limit backend.
 
 ## Environment contract
 
-| Variable | Default | Effect |
-| --- | --- | --- |
-| NEXUS_ENV | development | production enables strict startup checks |
-| NEXUS_SECRET_KEY | random (dev only) | required in production |
-| NEXUS_SECURE_COOKIES | 1 | must be 1 in production; startup fails otherwise |
-| NEXUS_SESSION_ABSOLUTE_TIMEOUT | 43200 | absolute session age in seconds |
-| RATELIMIT_STORAGE_URI | redis://redis:6379/0 | shared limiter; memory:// rejected in production |
-| TRUSTED_PROXIES | 0 | number of proxy hops whose X-Forwarded-* headers are trusted |
-| NEXUS_ALLOWED_HOSTS | empty | optional comma-separated exact names or CIDRs for device targets |
-| DATABASE_URL | sqlite dev file | PostgreSQL URL in compose |
+See `docs/SECRETS.md` for generation, rotation and CI checks. Minimum values:
 
-## Reverse proxy and client IPs
-
-With TRUSTED_PROXIES=0 (default), Flask ignores X-Forwarded-For, X-Forwarded-
-Proto, X-Forwarded-Host, X-Forwarded-Port and X-Forwarded-Prefix. A direct
-client therefore cannot spoof its address or scheme to evade per-IP rate
-limits or secure-cookie decisions.
-
-If exactly one reverse proxy fronts NEXUS, set TRUSTED_PROXIES=1. The proxy
-must overwrite (not append to) forwarded headers it accepts from clients, and
-the app must not be reachable directly. Each additional proxy hop increases the
-count. Setting the count too high lets a client prepend a forged address.
-
-Example (Caddy or nginx on the same host):
-
-    TRUSTED_PROXIES=1
-    RATELIMIT_STORAGE_URI=redis://redis:6379/0
+| Variable | Policy |
+| --- | --- |
+| NEXUS_ENV | compose defaults to `production`; enables strict checks. `development` is only for loopback HTTP. |
+| NEXUS_SECRET_KEY | required in production, >= 32 chars, not a placeholder |
+| NEXUS_TOTP_KEY | required in production, one or more valid Fernet keys |
+| POSTGRES_PASSWORD | required, >= 24 chars, URL-safe |
+| REDIS_PASSWORD | required, >= 24 chars, URL-safe; also embedded in the limiter URI |
+| NEXUS_SECURE_COOKIES | must be 1 in production |
+| DATABASE_URL | PostgreSQL with a password >= 24 chars; SQLite is rejected |
+| RATELIMIT_STORAGE_URI | Redis with a password; `memory://` is rejected |
+| TRUSTED_PROXIES | exact proxy hop count; 0 trusts no forwarded headers |
+| NEXUS_ALLOWED_HOSTS | optional comma-separated exact names or CIDRs |
 
 ## Rate limiting
 
-- Flask-Limiter uses redis://redis:6379/0, so counters are shared across
-  gunicorn workers and replicas. Redis has no persistence and no host port;
-  it is a disposable abuse-control store, not an audit store.
+- Flask-Limiter uses Redis, so counters are shared across gunicorn workers and
+  replicas. Redis is a disposable abuse-control store, not an audit store.
+- Redis requires a password even though it is only on the internal bridge.
 - Defaults: 120/minute per client; login 8/minute; MFA 10/minute; OIDC start/
   callback 10/minute; invite acceptance 10/minute.
-- In production, configuring memory:// aborts startup instead of silently
-  running per-process counters.
 
 ## Sessions
 
@@ -84,17 +164,29 @@ Example (Caddy or nginx on the same host):
 - Collection: ship container stdout to the log pipeline; protect it as
   security telemetry. The redactor masks password/secret/totp/otp/token
   key-value shapes but does not replace disciplined call sites.
+- No secret is written to compose files, command lines or healthcheck output.
+  Runtime environment values are visible to anyone with Docker API access;
+  protect that socket as root-equivalent.
 
-## Health and startup
+## Backups
 
-- /healthz returns 200 without authentication.
-- nexus waits for db and redis healthchecks before starting.
-- Production startup fails when NEXUS_SECRET_KEY is missing, secure cookies are
-  disabled, or the limiter falls back to memory://.
+See `docs/BACKUP.md`. The optional `backup` profile is a pg_dump sidecar on
+`nexus_backend`; it is not started by default. Redis is not backed up because
+it holds only disposable rate-limit counters.
 
 ## Rollback
 
-- This branch is not deployed. To roll back locally: git switch main, remove the
-  redis service and the new environment keys from compose.yaml, drop the redis
-  pin from requirements.in and regenerate requirements.lock, then restart the
-  stack. Database schema is unchanged by this task.
+This branch is not deployed. To roll back locally:
+
+1. `git switch main` and restore the previous `compose.yaml` and
+   `guacamole/compose.yaml`.
+2. `docker compose down` (never `-v` unless deleting data is intended).
+3. Start the previous stack. Data volume names are unchanged because the
+   compose project name was not overridden.
+4. Remove the new networks if no longer used:
+   `docker network rm nexus_frontend nexus_backend`.
+5. If rolling back the Redis password change, restart Redis and nexus with the
+   old environment. Redis is stateless, so no data migration is required.
+6. Database schema is unchanged by this task. Migration `0002` only changed an
+   `UPDATE` literal from `0` to `FALSE` so PostgreSQL accepts it; no schema or
+   data rollback is needed.

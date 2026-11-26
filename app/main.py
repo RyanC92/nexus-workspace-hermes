@@ -39,6 +39,7 @@ from sqlalchemy import or_, select
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from app.netguard import validate_device_host
+from app.secret_checks import validate_secrets
 from app.totp_crypto import InvalidToken, build_fernet, decrypt_secret, encrypt_secret
 
 PRODUCTION = os.environ.get('NEXUS_ENV') == 'production'
@@ -73,6 +74,12 @@ def resolve_ratelimit_storage_uri():
     return uri
 
 
+if PRODUCTION and os.environ.get('NEXUS_SECURE_COOKIES') != '1':
+    raise RuntimeError('NEXUS_SECURE_COOKIES=1 required in production')
+if PRODUCTION:
+    # Fail closed before the WSGI app exists; messages never echo values.
+    validate_secrets(os.environ)
+
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.environ.get('NEXUS_SECRET_KEY') or secrets.token_hex(32),
@@ -85,10 +92,6 @@ app.config.update(
     SESSION_ABSOLUTE_TIMEOUT=_bounded_int_env('NEXUS_SESSION_ABSOLUTE_TIMEOUT', 43200, 1),
     WTF_CSRF_TIME_LIMIT=3600,
 )
-if PRODUCTION and not os.environ.get('NEXUS_SECRET_KEY'):
-    raise RuntimeError('NEXUS_SECRET_KEY required in production')
-if PRODUCTION and os.environ.get('NEXUS_SECURE_COOKIES') != '1':
-    raise RuntimeError('NEXUS_SECURE_COOKIES=1 required in production')
 db = SQLAlchemy(app)
 migrate = Migrate(app, db)
 csrf = CSRFProtect(app)

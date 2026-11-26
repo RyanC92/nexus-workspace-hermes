@@ -36,6 +36,16 @@ jobs:
       - name: Install dev dependencies
         run: pip install --require-hashes -r requirements-dev.lock
 
+      - name: Deployment secret policy
+        env:
+          NEXUS_SECRET_KEY: 3f514e024fe27fe95b40946e3cda470ba5f916eb35d87140658b10237a474fdf
+          NEXUS_TOTP_KEY: Y806ml7BqEONb77pSeRDR2hLaToSHp8LnxI0AGD7itc=
+          POSTGRES_PASSWORD: MxdbF1y8VuFuPmEQyBh_3h2grHT6xQXTYYs6c4SsgRs
+          REDIS_PASSWORD: 5DnsW6x2kt-mC7lpvYjLQNGxHtxwREWb9lHi4eaRuO0
+          DATABASE_URL: postgresql+psycopg://nexus:MxdbF1y8VuFuPmEQyBh_3h2grHT6xQXTYYs6c4SsgRs@db:5432/nexus
+          RATELIMIT_STORAGE_URI: redis://:5DnsW6x2kt-mC7lpvYjLQNGxHtxwREWb9lHi4eaRuO0@redis:6379/0
+        run: scripts/check-secrets.sh
+
       - name: Ruff lint
         run: ruff check app tests
 
@@ -61,6 +71,16 @@ jobs:
       - uses: actions/checkout@v7.0.1
 
       - uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Validate compose interpolation
+        env:
+          NEXUS_SECRET_KEY: 3f514e024fe27fe95b40946e3cda470ba5f916eb35d87140658b10237a474fdf
+          NEXUS_TOTP_KEY: Y806ml7BqEONb77pSeRDR2hLaToSHp8LnxI0AGD7itc=
+          POSTGRES_PASSWORD: MxdbF1y8VuFuPmEQyBh_3h2grHT6xQXTYYs6c4SsgRs
+          REDIS_PASSWORD: 5DnsW6x2kt-mC7lpvYjLQNGxHtxwREWb9lHi4eaRuO0
+        run: |
+          docker compose config --quiet
+          docker compose -f guacamole/compose.yaml config --quiet
 
       - name: Build image
         uses: docker/build-push-action@v7.4.0
