@@ -1,9 +1,4 @@
-Flask==3.1.1
-Flask-SQLAlchemy==3.1.1
-Flask-WTF==1.2.2
-Flask-Limiter==3.12
-Authlib==1.6.0
-argon2-cffi==25.1.0
-pyotp==2.9.0
-psycopg[binary]==3.2.9
-gunicorn==23.0.0
+# Runtime dependencies are hash-pinned in requirements.lock.
+# Edit requirements.in, then regenerate the lock:
+#   pip-compile --generate-hashes requirements.in
+-r requirements.lock

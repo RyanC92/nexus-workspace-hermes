@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, tests, dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.lock
+
+      - name: Install runtime dependencies
+        run: pip install --require-hashes -r requirements.lock
+
+      - name: Install dev dependencies
+        run: pip install --require-hashes -r requirements-dev.lock
+
+      - name: Ruff lint
+        run: ruff check app tests
+
+      - name: Bandit SAST
+        run: bandit -r app -ll -q
+
+      - name: Pytest
+        env:
+          NEXUS_SECRET_KEY: ci-only-not-a-real-secret
+          NEXUS_SECURE_COOKIES: "0"
+          DATABASE_URL: sqlite:////tmp/nexus-ci.sqlite
+        run: pytest -q
+
+      - name: Dependency audit (pip-audit)
+        run: pip-audit -r requirements.lock --strict --desc
+
+  container:
+    name: Build, scan and smoke test image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Build image
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          load: true
+          tags: nexus-workspace:ci
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@0.36.0
+        with:
+          image-ref: nexus-workspace:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          vuln-type: os,library
+
+      - name: Run container
+        run: |
+          docker run -d --name nexus-ci -p 18080:8080 \
+            -e NEXUS_SECRET_KEY=ci-only-not-a-real-secret \
+            -e NEXUS_SECURE_COOKIES=0 \
+            -e DATABASE_URL=sqlite:////tmp/nexus-ci.sqlite \
+            nexus-workspace:ci
+
+      - name: Wait for /healthz
+        run: |
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/healthz; then exit 0; fi
+            sleep 2
+          done
+          docker logs nexus-ci
+          exit 1
+
+      - name: Wait for Docker healthcheck
+        run: |
+          for _ in $(seq 1 60); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' nexus-ci)"
+            if [ "$status" = "healthy" ]; then exit 0; fi
+            if [ "$status" = "unhealthy" ]; then break; fi
+            sleep 2
+          done
+          docker inspect --format '{{json .State.Health}}' nexus-ci
+          docker logs nexus-ci
+          exit 1
+
+      - name: Container logs on failure
+        if: failure()
+        run: docker logs nexus-ci || true
