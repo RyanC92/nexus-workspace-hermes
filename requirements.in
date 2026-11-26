@@ -6,6 +6,8 @@ Flask-Limiter==3.12
 Flask-Migrate==4.1.0
 Authlib==1.9.10
 argon2-cffi==25.1.0
+# Fernet envelope encryption for TOTP seeds; already locked transitively via Authlib.
+cryptography==50.0.2
 pyotp==2.9.0
 requests==2.34.2
 psycopg[binary]==3.2.9
