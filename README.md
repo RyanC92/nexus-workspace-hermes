@@ -1,6 +1,6 @@
 # Nexus Workspace
 
-**Status: development starter, NOT production ready.** This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API. RDP **and VNC** launches are **authorized by NEXUS before** any Guacamole gateway session is created; SSH has a real authorization/session stub but no transport yet, and RustDesk hands off to the native client without browser embedding. The workspace dashboard is bound to real server data: visible devices from `GET /api/devices`, authorized `RemoteSession` rows from `GET /api/sessions`, and a paginated audit feed from `GET /api/audit`. Terminal input and SFTP file browsing are explicitly **pending/unavailable** until the P2 transports land; no shell output or sample files are rendered. See `docs/UI_SECURITY.md` for the clipboard, keyboard and CSP notes.
+**Status: Day 1 release candidate (v0.1.0), NOT production ready for P2 remote transports.** See `docs/RELEASE.md` for the deploy, backup-drill, rollback and sign-off checklist; `/readyz` reports database and rate-limit backend readiness. This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API. RDP **and VNC** launches are **authorized by NEXUS before** any Guacamole gateway session is created; SSH has a real authorization/session stub but no transport yet, and RustDesk hands off to the native client without browser embedding. The workspace dashboard is bound to real server data: visible devices from `GET /api/devices`, authorized `RemoteSession` rows from `GET /api/sessions`, and a paginated audit feed from `GET /api/audit`. Terminal input and SFTP file browsing are explicitly **pending/unavailable** until the P2 transports land; no shell output or sample files are rendered. See `docs/UI_SECURITY.md` for the clipboard, keyboard and CSP notes.
 
 ## Local start
 
@@ -21,8 +21,8 @@ The Docker app is bound to localhost by default; put a properly configured TLS r
 - Schema changes are versioned with Alembic via Flask-Migrate. Apply with `docker compose exec nexus flask db upgrade`; the container entrypoint also runs `flask db upgrade` on start.
 - A database created by the old `create_all()` scaffold has no `alembic_version` table. Mark the baseline once: `docker compose run --rm -e NEXUS_DB_STAMP_BASELINE=1 nexus flask db upgrade`. For a fresh database, just `docker compose up`.
 - Runtime dependencies live in `requirements.in` and are hash-locked in `requirements.lock`. Rebuild the lock with `pip-compile --generate-hashes requirements.in` after installing pip-tools; `requirements-dev.in`/`requirements-dev.lock` cover CI tooling.
-- The Docker build installs with `pip install --require-hashes -r requirements.lock`, runs as the unprivileged `nexus` user, and defines a `/healthz` HEALTHCHECK (also set in `compose.yaml`).
-- `.github/workflows/ci.yml` runs the deployment secret policy, Ruff, Bandit, pytest, pip-audit, a Docker build, a container healthcheck smoke test, and a Trivy image scan that fails on fixable HIGH/CRITICAL findings.
+- The Docker build installs with `pip install --require-hashes -r requirements.lock`, runs as the unprivileged `nexus` user, and defines a `/healthz` HEALTHCHECK (also set in `compose.yaml`). The image carries OCI version/revision labels from the `VERSION` file and the CI commit; `/readyz` checks the database and shared rate-limit backend.
+- `.github/workflows/ci.yml` runs the deployment secret policy, Ruff, Bandit, pytest, pip-audit, a Docker build tagged `ci`/`<sha>`/`<version>`, a container healthcheck smoke test, a blocking Trivy image scan, and a non-blocking informational SBOM. Provenance limits are documented in `docs/PROVENANCE.md`.
 
 ## OIDC (development integration)
 
@@ -54,6 +54,11 @@ The `guacamole/` directory contains gateway setup notes and compose configuratio
 - `POST /api/devices/<id>/ssh-launch` runs the real authorization gate (control access, `protocol == 'ssh'`, netguard host validation, known-host policy), creates an active `remote_session` and returns `{session_id, websocket_url, expires_in, expires_at, known_hosts_mode}`. The attach URL `/ssh/<session_id>` enforces login, ownership, active-status and expiry, then returns `501 ssh_transport_pending`: the paramiko/asyncssh transport and browser terminal are P2. `SSH_KNOWN_HOSTS_STRICT` defaults to strict and rejects browser-supplied host keys; `SSH_LAUNCH_TTL` defaults to 3600 seconds. See `docs/SSH_BROKER.md`.
 - `POST /api/devices/<id>/rustdesk-launch` returns `{client_url, protocol, instructions}` with a `rustdesk://<id>` deep link for the native client. NEXUS does not proxy the stream, store a RustDesk password or claim browser embedding, and creates no misleading session row; it audits `rustdesk_launch`. See `docs/RUSTDESK.md` for self-hosting, licensing and limitations.
 - Device credentials are **not** stored in NEXUS. The P2 vault boundary is in `docs/CREDENTIAL_VAULT.md`.
+
+## Release readiness
+
+- `/healthz` is liveness only (no database or Redis dependency). `/readyz` returns `{status, checks:{db, redis}}`: `200` when the database is reachable and Redis is reachable or explicitly disabled (`memory://` in development), otherwise `503`. It never echoes connection URIs.
+- The release gate, secret rotation, TLS termination, restore drill, rollback and sign-off table are in `docs/RELEASE.md`; audit/log retention is in `docs/LOG_RETENTION.md`.
 
 ## Backups
 

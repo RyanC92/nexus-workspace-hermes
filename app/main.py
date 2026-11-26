@@ -20,6 +20,7 @@ from functools import wraps
 from urllib.parse import quote, urlencode
 
 import pyotp
+import redis
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
 from authlib.integrations.flask_client import OAuth
@@ -69,18 +70,25 @@ def trusted_proxy_hops():
         return 0
 
 
-def resolve_ratelimit_storage_uri():
-    """Shared rate-limit backend.
+def ratelimit_backend_uri():
+    """Configured rate-limit backend URI.
 
     Outside production an unset backend falls back to in-process counters so a
-    single container (or a development shell) never tries to reach Redis. In
-    production the same fallback is refused at startup, so a missing or
-    memory-only backend fails closed instead of silently using per-process
-    counters.
+    single container (or a development shell) never tries to reach Redis.
+    Readiness reports memory:// as "disabled", not as a shared backend.
     """
     uri = (os.environ.get('RATELIMIT_STORAGE_URI') or os.environ.get('REDIS_URL') or 'memory://').strip()
-    if not uri:
-        uri = 'memory://'
+    return uri or 'memory://'
+
+
+def resolve_ratelimit_storage_uri():
+    """Backend used to build the limiter, with the production policy applied.
+
+    In production the memory fallback is refused at startup, so a missing or
+    memory-only backend fails closed instead of silently using per-process
+    counters. Kept as a named helper so startup and /readyz agree on policy.
+    """
+    uri = ratelimit_backend_uri()
     if os.environ.get('NEXUS_ENV') == 'production' and uri.startswith('memory://'):
         raise RuntimeError('RATELIMIT_STORAGE_URI/REDIS_URL must be a shared backend in production; memory:// is not allowed')
     return uri
@@ -800,11 +808,52 @@ def headers(response):
     return response
 
 
+def _database_ready():
+    """True when the app can open a connection and run a trivial query."""
+    try:
+        with db.engine.connect() as connection:
+            connection.execute(select(1))
+        return True
+    except Exception:
+        return False
+
+
+def _redis_ready(uri):
+    """Probe the shared rate-limit backend without ever echoing the URI.
+
+    Returns 'ok', 'fail' or 'disabled'. memory:// is reported as disabled
+    because per-process counters cannot answer for other replicas.
+    """
+    if not uri or uri.startswith('memory://'):
+        return 'disabled'
+    try:
+        client = redis.Redis.from_url(uri, socket_connect_timeout=2, socket_timeout=2)
+        return 'ok' if client.ping() else 'fail'
+    except Exception:
+        return 'fail'
+
+
 @app.get('/healthz')
 @limiter.exempt
 def health():
     # Liveness must never depend on Redis or on request counters.
     return {'status': 'ok'}
+
+
+@app.get('/readyz')
+@limiter.exempt
+def readyz():
+    """Readiness: dependencies must be usable before traffic is routed here.
+
+    Liveness stays on /healthz. This probe is exempt from the default limit so
+    an orchestrator can poll it, and it never returns configured URIs or
+    connection details.
+    """
+    database_ok = _database_ready()
+    redis_state = _redis_ready(ratelimit_backend_uri())
+    checks = {'db': 'ok' if database_ok else 'fail', 'redis': redis_state}
+    ready = database_ok and redis_state in ('ok', 'disabled')
+    return jsonify({'status': 'ok' if ready else 'unavailable', 'checks': checks}), (200 if ready else 503)
 
 
 @app.route('/login', methods=['GET', 'POST'])
