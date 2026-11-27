@@ -8,3 +8,9 @@ __pycache__
 tests
 docs
 guacamole
+
+node_modules
+test-results
+playwright-report
+blob-report
+storageState.json

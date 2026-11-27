@@ -33,3 +33,10 @@ htmlcov/
 # Build artifacts
 dist/
 build/
+
+# Playwright / Node E2E
+node_modules/
+test-results/
+playwright-report/
+blob-report/
+storageState.json

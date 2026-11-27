@@ -1,0 +1,18 @@
+{
+  "name": "nexus-workspace-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Chromium Playwright smoke tests for the NEXUS workspace",
+  "scripts": {
+    "test:e2e": "playwright test",
+    "test:e2e:list": "playwright test --list",
+    "test:e2e:report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
