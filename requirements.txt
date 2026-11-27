@@ -1,4 +1,17 @@
-# Runtime dependencies are hash-pinned in requirements.lock.
-# Edit requirements.in, then regenerate the lock:
-#   pip-compile --generate-hashes requirements.in
--r requirements.lock
+# Direct runtime dependencies, pinned. requirements.lock hash-pins these and
+# every transitive dependency; install with:
+#   pip install --require-hashes -r requirements.lock
+# Edit requirements.in, then regenerate both files with pip-compile.
+Flask==3.1.3
+Flask-SQLAlchemy==3.1.1
+Flask-Migrate==4.1.0
+Flask-WTF==1.2.2
+Flask-Limiter==3.12
+Authlib==1.9.10
+requests==2.34.2
+argon2-cffi==25.1.0
+pyotp==2.9.0
+cryptography==50.0.2
+psycopg[binary]==3.2.9
+gunicorn==23.0.0
+redis==5.2.1
