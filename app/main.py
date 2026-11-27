@@ -170,7 +170,7 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=3600,
     SESSION_ABSOLUTE_TIMEOUT=_bounded_int_env('NEXUS_SESSION_ABSOLUTE_TIMEOUT', 43200, 1),
     WTF_CSRF_TIME_LIMIT=3600,
-    RATELIMIT_HEADERS_ENABLED=True,
+    RATELIMIT_HEADERS_ENABLED=True,  # expose X-RateLimit-* / Retry-After on 429
     # Flask-Sock bounds for GET /ws/remote/<protocol>/<device_id>: a single
     # inbound message is capped at 1 MiB (frames are far smaller), a protocol
     # ping every 25s detects dead peers and idle NAT mappings, and 64 KiB is
