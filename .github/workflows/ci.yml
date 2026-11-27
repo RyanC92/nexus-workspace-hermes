@@ -160,3 +160,88 @@ jobs:
       - name: Container logs on failure
         if: failure()
         run: docker logs nexus-ci || true
+
+  e2e:
+    name: Playwright smoke (chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # Independent of checks: this job exercises the built image through a browser.
+    env:
+      NEXUS_ENV: development
+      NEXUS_SECURE_COOKIES: "0"
+      NEXUS_SECRET_KEY: 3f514e024fe27fe95b40946e3cda470ba5f916eb35d87140658b10237a474fdf
+      NEXUS_TOTP_KEY: Y806ml7BqEONb77pSeRDR2hLaToSHp8LnxI0AGD7itc=
+      POSTGRES_PASSWORD: MxdbF1y8VuFuPmEQyBh_3h2grHT6xQXTYYs6c4SsgRs
+      REDIS_PASSWORD: 5DnsW6x2kt-mC7lpvYjLQNGxHtxwREWb9lHi4eaRuO0
+      # Disposable smoke fixtures. Not production credentials.
+      TEST_USER_EMAIL: e2e-owner@example.test
+      TEST_USER_PASSWORD: e2e-owner-password-2f8c1d
+      TEST_TOTP_SECRET: JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Start NEXUS stack
+        run: docker compose up -d --build
+
+      - name: Wait for readiness
+        run: |
+          for _ in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8080/readyz >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs --no-color
+          exit 1
+
+      - name: Create smoke user
+        run: |
+          printf '%s\n%s\n%s\n' "$TEST_USER_EMAIL" operator "$TEST_USER_PASSWORD" \
+            | docker compose exec -T nexus flask create-user
+
+      - name: Seed TOTP and devices
+        run: |
+          docker compose exec -T \
+            -e TEST_USER_EMAIL="$TEST_USER_EMAIL" \
+            -e TEST_TOTP_SECRET="$TEST_TOTP_SECRET" \
+            nexus python - < scripts/e2e_seed.py
+
+      - name: Run Playwright smoke suite
+        env:
+          BASE_URL: http://127.0.0.1:8080
+          TEST_USER_EMAIL: e2e-owner@example.test
+          TEST_USER_PASSWORD: e2e-owner-password-2f8c1d
+          TEST_TOTP_SECRET: JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP
+        run: npx playwright test
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v
