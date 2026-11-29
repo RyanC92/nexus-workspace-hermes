@@ -40,3 +40,6 @@ test-results/
 playwright-report/
 blob-report/
 storageState.json
+
+# Isolated worktrees
+.worktrees/

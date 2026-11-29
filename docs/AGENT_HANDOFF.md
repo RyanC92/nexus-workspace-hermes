@@ -7,7 +7,8 @@ Build a **self-hosted Docker, multi-user remote-access workspace** with one unif
 ## Delivered in this ZIP
 
 - `app/main.py`: server-side login, Argon2id password hashes, required TOTP enrollment/verification, optional pre-bound OIDC, role column, minimal audit events, CSRF and basic request limiting.
-- `app/templates/workspace.html`: original interactive NEXUS UI, behind authentication, with a demo warning and logout.
+- `app/templates/workspace.html`: original interactive NEXUS UI, behind authentication, with a demo warning and logout. Device and group inventory is live (per-user and shared via groups); fleet health, sessions and terminal remain illustrative, and the activity/audit panel shows only actions taken in the current page session.
+- `tests/test_inventory.py`: 26 tests for device/group APIs, ownership scoping, CSRF, input validation and the template's no-demo-data contract. Recent hardening is covered by `test_mutations_reject_non_object_json_body`, `test_workspace_api_sends_csrf_for_bodyless_mutations`, and the extended `test_delete_requires_csrf`.
 - `Dockerfile`, `compose.yaml`, `.env.example`: app + PostgreSQL containers with loopback-only web port.
 - `guacamole/`: prior Guacamole/guacd gateway deployment notes and compose. **Independent stack**; NEXUS does not automatically configure or authorize it.
 - `README.md`: exact start instructions and known gaps.
@@ -26,7 +27,7 @@ Build a **self-hosted Docker, multi-user remote-access workspace** with one unif
 
 ### P1 — Functional Day 1
 
-1. Implement persisted device inventory, tags, folders, favorites, ownership/sharing and search; replace hard-coded sample fleet data.
+1. **[PARTIAL] Done for devices, ownership/sharing and search (2026-11-27)** — persisted per-user inventory plus group sharing, wired end to end (`039f2b6` models/APIs, `e17a495` hardening, `a7ec3f6` workspace UI); hard-coded sample fleet data is removed. **Not yet done:** tags, folders and server-side favorites (favorites are client-side `localStorage` only). See [P1.1 implementation notes](#p11-implementation-notes).
 2. Implement real remote connection broker with explicit protocol adapters (`ssh`, `rdp`, `vnc`, `rustdesk`) and session records, lifecycle, limits and audit events.
 3. RDP: integrate Guacamole via its supported server-side integration/API or authenticated reverse-proxy pattern; enforce NEXUS authorization BEFORE gateway session creation. Support clipboard and keyboard controls after security review. Never expose Guacamole admin credentials to browser.
 4. SSH: use a maintained server-side SSH library, known-host verification and credential vault; render terminal in browser with controlled websocket and permission checks.
@@ -34,6 +35,57 @@ Build a **self-hosted Docker, multi-user remote-access workspace** with one unif
 6. RustDesk: validate actual server/client integration feasibility and licensing, and define an authenticated session launch strategy; don't claim browser embedding without a proven transport.
 7. Replace synthetic metrics, events, terminal and file browser with real authorized backend data. Explicitly label unavailable features.
 8. Provide integration and end-to-end tests with isolated disposable endpoints. No real infrastructure data in fixtures.
+
+### P1.1 implementation notes
+
+**Status: PARTIAL** — DONE for inventory, ownership/sharing and search; tags, folders and server-side favorites remain. Verified 2026-11-27: `pytest tests/test_inventory.py -v` -> **26 passed**.
+
+| Area | What shipped |
+| --- | --- |
+| Models | `Device` (`name`, `host`, `protocol`, indexed `owner_id`), `Group` (`name`, `owner_id`, unique per owner), `GroupMember` (`group_id`, `user_id`, `role`), `GroupDevice` (`group_id`, `device_id`). The schema is created by Alembic (`0001_baseline`; `0002_lifecycle` for later columns); only tests call `create_all`. |
+| APIs | `GET/POST /api/devices`, `GET /api/devices/<id>`, `GET/POST /api/groups`, `POST /api/groups/<id>/members`, `POST /api/groups/<id>/devices`, `DELETE /api/groups/<id>/members/<uid>`, `DELETE /api/groups/<id>/devices/<did>`. All authenticated; POST/DELETE require `X-CSRFToken`. |
+| Scoping | `/api/devices` returns the caller's devices plus devices shared through groups the caller belongs to (deduped, sorted). Group lookups return **404** (not 403) to non-members so group existence does not leak; another user's private device is also 404. Only a device's owner can share it; only the group/device owner can revoke it. |
+| UI | The workspace bundle (`app/static/app.js`, loaded by `workspace.html`) loads both endpoints on start, and supports Add host, New group, add member by email + role, share device, device search, "Owned by you" vs "Shared by <email>", empty/loading/error states and a CSRF token read from the logout form. |
+| Audit | Server-side `Audit` rows are written by `log()`: `device_created`, `group_created`, `group_member_added`, `group_device_added`, `group_member_removed`, `group_device_removed`, and `group_devices_revoked` when a departing member's devices are unshared (`app/main.py:444`). No credentials or secrets are recorded. **`GET /api/audit?since=<iso>&limit=<n>`** (Task 6) returns `event`, `user_id` and `timestamp` to auditors/admins/owners, oldest first, paged with `X-Audit-Next-Since`; `meta_json`/`correlation_id` are never exposed — see the activity-feed note below. |
+| Tests | `tests/test_inventory.py`: 26 tests — visibility/scoping, 404 non-members, auth redirects, CSRF on POST/DELETE, host and length validation, protocol canonicalisation, duplicate handling, audit rows, ordering, rejection of non-object JSON bodies (`test_mutations_reject_non_object_json_body`), CSRF on body-less DELETEs (`test_delete_requires_csrf` extended), the workspace `api()` non-GET token contract (`test_workspace_api_sends_csrf_for_bodyless_mutations`), and a template test asserting no demo fleet data. Run in an isolated venv; pytest is **not** in `requirements.txt`. |
+
+#### Delivered RBAC and schema state (supersedes the historical seam)
+
+The earlier "deferred RBAC and migration seam" notes described the Task 1
+starting point and are **obsolete**. Current state (verified 2026-11-27):
+
+- **Roles are consulted.** `app/authz.py` is the single authorization source.
+  `actor_group_role()` derives `owner` from `Group.owner_id` and never honours
+  an `owner` value from a membership row; `role_allows()` /
+  `GROUP_PERMISSIONS` gate member management and device share/revoke;
+  `require_group_perm()` returns 404 to non-members (no group-existence leak)
+  and 403 to under-privileged members. Global `User.role` gates account
+  lifecycle (`ADMIN_ROLES`), TOTP admin recovery and audit reads
+  (`AUDIT_READER_ROLES`); a global auditor is read-only on mutations
+  (`is_read_only_actor`). `tests/test_rbac.py` covers the permission matrix;
+  no `TODO(rbac+migrations)` markers remain.
+- **Alembic owns the schema.** Revisions `0001_baseline` and
+  `0002_lifecycle` are applied by the container entrypoint
+  (`flask db upgrade head`) before gunicorn. The app no longer calls
+  `db.create_all()`. The baseline adopts a pre-Alembic volume (adds the
+  Task 2/3/5 columns, backfills `audit.timestamp`, drops the obsolete
+  plaintext `user.totp_secret`); `tests/test_migrations.py` pins fresh,
+  idempotent, legacy-adoption, downgrade and PostgreSQL roundtrips.
+- **Shared state exists.** Flask-Limiter counters use Redis in the deployed
+  composition (`RATELIMIT_STORAGE_URI`; `memory://` is refused when
+  `NEXUS_ENV=production`), and sessions are server-side rows with hashed
+  tokens, logout deletion and individual/all-session revocation. Browser
+  favorites remain client-side `localStorage` only.
+- **SQLite foreign keys** are still not enforced in the test fixtures;
+  PostgreSQL is the integrity reference, and the migration parity tests check
+  constraints there.
+
+#### Known follow-ups (not blockers for Day 1)
+
+- **RESOLVED in Task 9 — Guacamole default port mismatch.** `guacamole/compose.yaml` now publishes `127.0.0.1:8081:8080`, `guacBase()` defaults to `http://127.0.0.1:8081/guacamole/`, and `README.md` documents the override. NEXUS keeps `127.0.0.1:8080`; the gateway Settings value is still user-editable in `localStorage` for other hosts, and a server-managed mapping remains a production follow-up.
+- **Activity feed is client-side and ephemeral.** `let events=[]` in `app/static/app.js`; `addEvent()` unshifts into that array and re-renders. The feed shows only user-triggered actions from the current page session (device added, group created, member added, device shared, and session started — the last from `connect()` and a **local preview only**) and **resets on reload**; the server trail is readable via `GET /api/audit` (auditor/admin/owner, bounded and paged), but this panel does not consume it. Do not present the panel as a durable audit log until it is wired to that endpoint.
+- **Title and banner copy.** The page `<title>` is still "NEXUS | Remote Workspace Demo", and the banner calls the audit panel "illustrative" while it actually renders current-session actions; sessions are local previews, not real streams. Reword both to distinguish live inventory from preview-only sessions/terminal and in-memory activity.
+- **RESOLVED in 7458528 — README stale claims.** Both stale spots are corrected: `README.md` now states that device inventory and group sharing are real and persisted, and the known-gaps list names the inventory APIs and persistence. The Guacamole URL setting remains documented in the README "Guacamole RDP" section. No action left.
 
 ### P2 — Production readiness
 
@@ -58,3 +110,9 @@ Build a **self-hosted Docker, multi-user remote-access workspace** with one unif
 ## Suggested first agent instruction
 
 > Inspect the NEXUS Day 1 ZIP and README. Do not assume the demo workspace is connected to real infrastructure. First run the Docker stack locally, reproduce login + TOTP + logout, and report all failing tests and security gaps. Then implement P0 controls and persisted RBAC/device models before touching remote desktop integrations. Keep Moonlight and enterprise SSO expansion out of Day 1. Make each change testable and document all tradeoffs. Do not deploy to the internet or use production credentials.
+
+## Paused pivot (2026-11-27, main @ 005064c)
+
+- PAUSED: TLS lockdown slice (Caddy + `NEXUS_SECURE_COOKIES=1` + ProxyFix, Tailscale-only). Design scoped, worktree `feat/tls-lockdown` created, no code merged. Resume in a new session.
+- NEXT PIVOT: native RDP — fork Guacamole and integrate as embedded UI sessions, not new-tab redirection. Open question carried over: fork-for-custom-client vs upstream-API-first (server-minted tunnel tokens via NEXUS-proxied WebSocket). Decide before designing.
+- Live state at pause: NEXUS on 127.0.0.1:8080 + 100.99.117.2:8080 (tight bind, no 0.0.0.0), Guacamole on 127.0.0.1:8081, 26 inventory tests green.

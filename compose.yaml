@@ -21,6 +21,8 @@ services:
       NEXUS_ENV: ${NEXUS_ENV:-production}
       NEXUS_SECRET_KEY: ${NEXUS_SECRET_KEY:?Generate a persistent secret}
       NEXUS_TOTP_KEY: ${NEXUS_TOTP_KEY:?Generate a persistent Fernet key}
+      # TOTP envelope key-encryption key (never stored in the database).
+      NEXUS_TOTP_KEK: ${NEXUS_TOTP_KEK:?Generate with Fernet.generate_key()}
       NEXUS_SECURE_COOKIES: ${NEXUS_SECURE_COOKIES:-1}
       NEXUS_SESSION_ABSOLUTE_TIMEOUT: ${NEXUS_SESSION_ABSOLUTE_TIMEOUT:-43200}
       # Shared limiter backend. The Redis password is URL-safe by policy.
@@ -34,6 +36,14 @@ services:
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      # IdP policy: require the provider's email_verified claim (default on).
+      OIDC_REQUIRE_VERIFIED_EMAIL: ${OIDC_REQUIRE_VERIFIED_EMAIL:-1}
+      # Egress allowlist for device targets (SSRF guard); empty = deny private.
+      NEXUS_EGRESS_ALLOWLIST: ${NEXUS_EGRESS_ALLOWLIST:-}
+      # Redis outage policy: 0 = fail closed, 1 = fail open.
+      RATELIMIT_SWALLOW_ERRORS: ${RATELIMIT_SWALLOW_ERRORS:-0}
+      # Proxy hops for ProxyFix; NEXUS_TRUSTED_PROXY_HOPS is the P0 spelling.
+      NEXUS_TRUSTED_PROXY_HOPS: ${NEXUS_TRUSTED_PROXY_HOPS:-1}
       # Optional native Guacamole gateway. Empty values leave RDP disabled
       # with a 503 from /api/devices/<id>/rdp-launch.
       GUAC_API_URL: ${GUAC_API_URL:-}
@@ -134,7 +144,7 @@ services:
       PGDATABASE: nexus
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set database password}
       BACKUP_DIR: /backups
-      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
       BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
       BACKUP_ONCE: ${BACKUP_ONCE:-0}
     volumes:

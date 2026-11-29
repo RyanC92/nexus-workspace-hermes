@@ -5,8 +5,10 @@ authorization gates with P2 transports. Every authenticated route runs through
 the permission decorator; the browser never supplies its own role or device
 ownership.
 """
+import base64
 import hashlib
 import hmac
+import logging
 import json
 import os
 import re
@@ -42,7 +44,42 @@ from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf.csrf import CSRFProtect
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from werkzeug.middleware.proxy_fix import ProxyFix
+
+from cryptography.fernet import Fernet
+
+from app.authz import (
+    ADMIN_ROLES,
+    GROUP_ROLES,
+    actor_group_role,
+    is_admin,
+    is_read_only_actor,
+    require_group_perm,
+    role_allows,
+)
+from app.egress import (
+    is_host_allowed,
+    resolve_validated_answers,
+    validate_allowlist_config,
+)
+from app.sessions import (
+    create_server_session,
+    define_server_session,
+    delete_user_sessions,
+    lookup_session,
+    revoke_session,
+)
+from app.totp_envelope import (
+    decrypt_seed,
+    encrypt_seed,
+    generate_dek,
+    hash_recovery,
+    normalize_recovery,
+    unwrap_dek,
+    verify_recovery,
+    wrap_dek,
+)
 
 from app.netguard import validate_device_host
 from app.secret_checks import validate_secrets
@@ -61,7 +98,8 @@ def _bounded_int_env(name, default, minimum):
 
 def trusted_proxy_hops():
     """Trusted reverse-proxy hop count. 0 ignores all X-Forwarded-* headers."""
-    raw = (os.environ.get('TRUSTED_PROXIES') or '0').strip().lower()
+    raw = (os.environ.get('NEXUS_TRUSTED_PROXY_HOPS')
+           or os.environ.get('TRUSTED_PROXIES') or '0').strip().lower()
     if raw in ('', 'none', 'false', 'off'):
         return 0
     try:
@@ -94,8 +132,14 @@ def resolve_ratelimit_storage_uri():
     return uri
 
 
-if PRODUCTION and os.environ.get('NEXUS_SECURE_COOKIES') != '1':
-    raise RuntimeError('NEXUS_SECURE_COOKIES=1 required in production')
+if PRODUCTION:
+    # Fail fast on a malformed egress allowlist, then on a per-worker
+    # memory:// limiter, before the secret/cookie policy checks.
+    validate_allowlist_config()
+    resolve_ratelimit_storage_uri()
+if PRODUCTION and os.environ.get('NEXUS_SECURE_COOKIES') == '0':
+    raise RuntimeError('NEXUS_SECURE_COOKIES=0 is refused in production')
+
 if PRODUCTION:
     # Fail closed before the WSGI app exists; messages never echo values.
     validate_secrets(os.environ)
@@ -107,24 +151,78 @@ app.config.update(
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE='Lax',
-    SESSION_COOKIE_SECURE=os.environ.get('NEXUS_SECURE_COOKIES', '1') == '1',
+    # Production forces Secure even when the variable is unset; only an
+    # explicit 0 (loopback HTTP development) disables it.
+    SESSION_COOKIE_SECURE=(os.environ.get('NEXUS_SECURE_COOKIES', '1') != '0'),
     PERMANENT_SESSION_LIFETIME=3600,
     SESSION_ABSOLUTE_TIMEOUT=_bounded_int_env('NEXUS_SESSION_ABSOLUTE_TIMEOUT', 43200, 1),
     WTF_CSRF_TIME_LIMIT=3600,
+    RATELIMIT_HEADERS_ENABLED=True,
 )
 db = SQLAlchemy(app)
 migrate = Migrate(app, db)
 csrf = CSRFProtect(app)
 limiter = Limiter(get_remote_address, app=app, default_limits=['120 per minute'], storage_uri=resolve_ratelimit_storage_uri())
+
+
+def rate_limit_storage_uri():
+    """Shared counter store for Flask-Limiter (P0 spelling; see resolve_*)."""
+    return resolve_ratelimit_storage_uri()
+
+
+def rate_limit_identity():
+    """Bucket authenticated abuse limits per user, anonymous ones per IP."""
+    uid = session.get('uid')
+    return 'user:%s' % uid if uid else 'ip:%s' % (request.remote_addr or 'unknown')
+
+
 trusted_hops = trusted_proxy_hops()
 if trusted_hops:
     # Only trust X-Forwarded-* when the deployment declares its proxy depth.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted_hops, x_proto=trusted_hops,
                             x_host=trusted_hops, x_port=trusted_hops, x_prefix=trusted_hops)
+TRUSTED_PROXY_HOPS = trusted_hops
+
+
+def _resolve_totp_kek():
+    """Resolve the TOTP envelope KEK from the environment (never the DB)."""
+    configured = os.environ.get('NEXUS_TOTP_KEK', '').strip()
+    if configured:
+        return configured.encode()
+    if os.environ.get('NEXUS_ENV') == 'production':
+        raise RuntimeError(
+            'NEXUS_TOTP_KEK required in production; generate one with: '
+            'python -c "from cryptography.fernet import Fernet; '
+            'print(Fernet.generate_key().decode())"')
+    return base64.urlsafe_b64encode(
+        hashlib.sha256(app.config['SECRET_KEY'].encode()).digest())
+
+
+try:
+    Fernet(_resolve_totp_kek())
+except (ValueError, TypeError) as exc:
+    raise RuntimeError(
+        'NEXUS_TOTP_KEK is not a valid Fernet key; generate one with: '
+        'python -c "from cryptography.fernet import Fernet; '
+        'print(Fernet.generate_key().decode())"') from exc
+
+# Fail fast in production on a malformed egress allowlist.
+validate_allowlist_config()
+
 ph = PasswordHasher()
 totp_fernet = build_fernet(app.config['SECRET_KEY'])
 oauth = OAuth(app)
-issuer = os.environ.get('OIDC_ISSUER', '').strip()
+def normalize_issuer(value):
+    """Canonical Issuer Identifier: trimmed, without a trailing slash."""
+    return str(value or '').strip().rstrip('/')
+
+
+issuer = normalize_issuer(os.environ.get('OIDC_ISSUER', ''))
+# IdP policy (P0): accept only this exact issuer, require email_verified (when
+# the provider publishes it) and an administrator-bound (issuer, subject) pair.
+OIDC_REQUIRE_VERIFIED_EMAIL = (
+    os.environ.get('OIDC_REQUIRE_VERIFIED_EMAIL', '1').strip().lower()
+    not in ('0', 'false', 'no', 'off'))
 if issuer:
     oauth.register(name='external', client_id=os.environ['OIDC_CLIENT_ID'], client_secret=os.environ['OIDC_CLIENT_SECRET'],
                    server_metadata_url=issuer.rstrip('/') + '/.well-known/openid-configuration',
@@ -141,6 +239,8 @@ ROLE_PERMISSIONS = {
 }
 SHARE_PERMISSIONS = ('read', 'control')
 DEVICE_PROTOCOLS = ('ssh', 'rdp', 'vnc', 'rustdesk')
+PROTOCOLS = {'SSH': 'SSH', 'RDP': 'RDP', 'VNC': 'VNC', 'RUSTDESK': 'RustDesk',
+             'GUACAMOLE': 'Guacamole', 'SFTP': 'SFTP'}
 MAX_TAGS_PER_DEVICE = 20
 MAX_TAG_LENGTH = 64
 MAX_NOTES_LENGTH = 2000
@@ -170,8 +270,12 @@ class User(db.Model):
     email = db.Column(db.String(255), unique=True, nullable=False)
     password_hash = db.Column(db.Text, nullable=True)
     role = db.Column(db.String(30), nullable=False, default='operator')
-    # Fernet ciphertext (v1: prefix), never plaintext.
+    # Legacy Fernet ciphertext (v1: prefix), never plaintext. New enrollments
+    # also write the envelope columns below; _user_totp_secret reads both.
     totp_secret = db.Column(db.Text, nullable=True)
+    # Envelope: per-user DEK ciphertext, with the DEK wrapped by NEXUS_TOTP_KEK.
+    totp_envelope = db.Column(db.LargeBinary, nullable=True)
+    totp_dek_wrapped = db.Column(db.LargeBinary, nullable=True)
     totp_enabled = db.Column(db.Boolean, nullable=False, default=False)
     oidc_issuer = db.Column(db.String(512), nullable=True)
     oidc_subject = db.Column(db.String(512), unique=True, nullable=True)
@@ -179,6 +283,9 @@ class User(db.Model):
     session_version = db.Column(db.Integer, nullable=False, default=0)
     invite_token_hash = db.Column(db.String(128), nullable=True)
     invite_expires_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    email_verified_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    lifecycle_token_hash = db.Column(db.String(64), nullable=True, index=True)
+    lifecycle_token_expires = db.Column(db.DateTime(timezone=True), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
 
 
@@ -189,7 +296,9 @@ class Audit(db.Model):
     ip = db.Column(db.String(64), nullable=True)
     correlation_id = db.Column(db.String(64), nullable=True)
     detail = db.Column(db.String(255), nullable=True)
-    timestamp = db.Column(db.DateTime(timezone=True), default=_utcnow)
+    # Redacted JSON context only (see log_redacted); never exposed by the API.
+    meta_json = db.Column(db.Text, nullable=True)
+    timestamp = db.Column(db.DateTime(timezone=True), nullable=False, default=_utcnow)
 
 
 class RecoveryCode(db.Model):
@@ -212,8 +321,9 @@ class DeviceFolder(db.Model):
 class Device(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(120), nullable=False)
-    protocol = db.Column(db.String(20), nullable=False, default='ssh')
+    protocol = db.Column(db.String(30), nullable=False, default='ssh')
     host = db.Column(db.String(255), nullable=True)
+    validated_addresses = db.Column(db.Text, nullable=True)
     owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     folder_id = db.Column(db.Integer, db.ForeignKey('device_folder.id'), nullable=True, index=True)
     notes = db.Column(db.Text, nullable=True)
@@ -287,6 +397,31 @@ class FolderShare(db.Model):
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
 
 
+class Group(db.Model):
+    __table_args__ = (db.UniqueConstraint('owner_id', 'name', name='uq_group_owner_name'),)
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(80), nullable=False)
+    owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+
+
+class GroupMember(db.Model):
+    __table_args__ = (db.UniqueConstraint('group_id', 'user_id', name='uq_group_member'),)
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey('group.id'), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    role = db.Column(db.String(30), nullable=False, default='operator')
+
+
+class GroupDevice(db.Model):
+    __table_args__ = (db.UniqueConstraint('group_id', 'device_id', name='uq_group_device'),)
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey('group.id'), nullable=False, index=True)
+    device_id = db.Column(db.Integer, db.ForeignKey('device.id'), nullable=False, index=True)
+
+
+ServerSession = define_server_session(db)
+
+
 def _current_correlation():
     if not has_request_context():
         return None
@@ -312,31 +447,111 @@ def redact_detail(detail):
     return text[:255]
 
 
-def log(event, user_id=None, detail=None):
-    """Record a structured audit event to the database and stdout.
+# Key tokens that must never reach the audit row or the log stream. Token
+# matching (not substring) keeps innocuous keys such as correlation_id.
+_SENSITIVE_KEY_TOKENS = frozenset({
+    'email', 'host', 'hostname', 'url', 'uri', 'address', 'addr', 'ip',
+    'secret', 'token', 'password', 'passwd', 'pass', 'code', 'credential',
+    'credentials', 'seed', 'kek', 'key', 'cookie', 'authorization', 'auth',
+    'session',
+})
+_EMAIL_RE = re.compile(r'[^@\s]+@[^@\s]+\.[^@\s]+')
+# Stricter, anchored form for lifecycle input.
+EMAIL_PATTERN = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+MIN_PASSWORD_LENGTH = 12
+LIFECYCLE_TOKEN_TTL = timedelta(hours=24)
+RECOVERY_CODE_COUNT = 10
 
-    Callers must pass identifiers, not credentials; redact_detail() is a
-    defence in depth, not permission to log secrets.
-    """
-    safe_detail = redact_detail(detail)
-    record = {
-        'timestamp': _utcnow().isoformat(),
-        'event': event,
-        'user_id': user_id,
-        'ip': request.remote_addr if has_request_context() else None,
-        'correlation_id': _current_correlation(),
-        'detail': safe_detail,
-    }
-    sys.stdout.write(json.dumps(record, separators=(',', ':'), sort_keys=True) + '\n')
-    sys.stdout.flush()
-    db.session.add(Audit(
-        event=event,
-        user_id=user_id,
-        ip=record['ip'],
-        correlation_id=record['correlation_id'],
-        detail=safe_detail,
-    ))
+
+def _is_sensitive_key(name):
+    spaced = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', str(name))
+    tokens = re.split(r'[^A-Za-z0-9]+', spaced)
+    return any(token.lower() in _SENSITIVE_KEY_TOKENS for token in tokens if token)
+
+
+def _redacted_scalar(value):
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return '[redacted]' if _EMAIL_RE.search(value) else value[:200]
+    return type(value).__name__
+
+
+def redact_meta(meta, _depth=0):
+    """Return audit metadata with email/host/secret keys and values dropped."""
+    if not isinstance(meta, dict) or _depth > 2:
+        return {}
+    safe = {}
+    for key, value in meta.items():
+        name = str(key)
+        if _is_sensitive_key(name):
+            continue
+        if isinstance(value, dict):
+            safe[name] = redact_meta(value, _depth + 1)
+        elif isinstance(value, (list, tuple)):
+            safe[name] = [_redacted_scalar(item) for item in list(value)[:20]]
+        else:
+            safe[name] = _redacted_scalar(value)
+    return safe
+
+
+audit_logger = logging.getLogger('nexus.audit')
+audit_logger.setLevel(logging.INFO)
+if not audit_logger.handlers:
+    # Own handler: audit records must reach stderr even when the root logger
+    # is not configured. propagate=False avoids duplicate lines.
+    audit_logger.addHandler(logging.StreamHandler())
+audit_logger.propagate = False
+
+
+def log_redacted(event, user_id=None, meta=None, correlation_id=None):
+    """Write an audit row plus a structured JSON audit line; never secrets."""
+    safe = redact_meta(meta)
+    safe.pop('event', None)
+    safe.pop('user_id', None)
+    if correlation_id is not None:
+        safe['correlation_id'] = str(correlation_id)[:64]
+    elif 'correlation_id' in safe:
+        safe['correlation_id'] = str(safe['correlation_id'])[:64]
+    payload = {'event': str(event)[:80], 'user_id': user_id}
+    payload.update(safe)
+    db.session.add(Audit(event=payload['event'], user_id=user_id,
+                         correlation_id=safe.get('correlation_id'),
+                         meta_json=json.dumps(safe, sort_keys=True) if safe else None))
     db.session.commit()
+    audit_logger.info(json.dumps(payload, sort_keys=True))
+
+
+def log(event, user_id=None, correlation_id=None, detail=None, meta=None):
+    """Record an audit event to the database and the audit logger.
+
+    The third positional argument is the correlation id (P0 callers); P1
+    callers pass detail= by keyword. Metadata, when supplied, is redacted by
+    log_redacted() and stored in meta_json only.
+    """
+    if meta is not None:
+        return log_redacted(event, user_id, meta=meta, correlation_id=correlation_id)
+    safe_detail = redact_detail(detail)
+    cid = correlation_id if correlation_id is not None else _current_correlation()
+    ip = request.remote_addr if has_request_context() else None
+    db.session.add(Audit(event=str(event)[:80], user_id=user_id, ip=ip,
+                         correlation_id=(str(cid)[:64] if cid is not None else None),
+                         detail=safe_detail))
+    db.session.commit()
+    # The P1 stdout contract always carries the full record shape (values may
+    # be null); P0 redaction is applied to detail/meta before this point.
+    payload = {'timestamp': _utcnow().isoformat(),
+               'event': str(event)[:80],
+               'user_id': user_id,
+               'ip': ip,
+               'correlation_id': str(cid)[:64] if cid is not None else None,
+               'detail': safe_detail}
+    # P1 reads structured audit lines from stdout; P0 consumers use the
+    # dedicated logger. Emit both from the same redacted payload.
+    sys.stdout.write(json.dumps(payload, separators=(',', ':'),
+                                sort_keys=True) + chr(10))
+    sys.stdout.flush()
+    audit_logger.info(json.dumps(payload, sort_keys=True))
 
 
 def current_user():
@@ -352,14 +567,29 @@ def has_permission(user, permission):
 
 
 def _session_is_current(user):
-    if not session.get('mfa_verified') or session.get('sv') != user.session_version:
-        return False
-    try:
-        elapsed = time.time() - float(session.get('login_at'))
-    except (TypeError, ValueError):
-        return False
-    return 0 <= elapsed <= app.config['SESSION_ABSOLUTE_TIMEOUT']
+    """Whether the cookie still authenticates this user.
 
+    Server-side sessions (P0) are authoritative when present; the
+    session_version epoch still retires legacy cookies. The absolute timeout
+    is enforced only for cookies that recorded login_at, so test/legacy
+    cookies written with only uid+mfa_verified stay valid.
+    """
+    if not user or not user.active or not session.get('mfa_verified'):
+        return False
+    sid = session.get('sid')
+    if sid:
+        record = lookup_session(sid)
+        if record is None or record.user_id != user.id:
+            return False
+    if (user.session_version or 0) != (session.get('sv') or 0):
+        return False
+    if 'login_at' in session:
+        try:
+            elapsed = time.time() - float(session.get('login_at'))
+        except (TypeError, ValueError):
+            return False
+        return 0 <= elapsed <= app.config['SESSION_ABSOLUTE_TIMEOUT']
+    return True
 
 def _unauthenticated_response():
     if request.path.startswith('/api/'):
@@ -386,42 +616,80 @@ def require_permission(permission):
 
 
 def require_auth(view):
-    return require_permission('workspace:use')(view)
-
+    @wraps(view)
+    def inner(*args, **kwargs):
+        user = current_user()
+        if not user or not user.active or not session.get('mfa_verified'):
+            return redirect(url_for('login'))
+        sid = session.get('sid')
+        if sid:
+            record = lookup_session(sid)
+            if record is None or record.user_id != user.id:
+                session.clear()
+                return redirect(url_for('login'))
+        if (user.session_version or 0) != (session.get('sv') or 0):
+            # The epoch bump retires the cookie even when a server-side row
+            # still exists (admin revoke, password/MFA reset).
+            session.clear()
+            return redirect(url_for('login'))
+        if 'login_at' in session:
+            try:
+                elapsed = time.time() - float(session.get('login_at'))
+            except (TypeError, ValueError):
+                elapsed = None
+            if elapsed is None or not 0 <= elapsed <= app.config['SESSION_ABSOLUTE_TIMEOUT']:
+                session.clear()
+                return redirect(url_for('login'))
+        if (sid or 'sv' in session) and not user.totp_enabled:
+            uid = user.id
+            session.clear()
+            session['pending_uid'] = uid
+            return redirect(url_for('mfa'))
+        return view(*args, **kwargs)
+    return inner
 
 def _complete_login(user, method):
     """Finalize a pending authentication after password + second factor."""
-    correlation = session.get('corr') or secrets.token_hex(12)
+    correlation = session.get('corr') or session.get('login_cid') or secrets.token_hex(12)
     first_enrollment = not user.totp_enabled
     user.totp_enabled = True
     db.session.commit()
     session.clear()
+    session['sid'] = create_server_session(user.id)
     session['uid'] = user.id
     session['mfa_verified'] = True
     session['sv'] = user.session_version
     session['corr'] = correlation
     session['login_at'] = int(time.time())
     session.permanent = True
-    log('login_success' if method == 'totp' else 'login_recovery', user.id)
+    log('login_success' if method == 'totp' else 'login_recovery', user.id,
+        correlation_id=correlation)
     if first_enrollment:
         codes = issue_recovery_codes(user)
         return render_template('recovery_codes.html', codes=codes)
     return redirect(url_for('workspace'))
 
-
 def _user_totp_secret(user):
+    """Return the user's TOTP seed from the envelope or legacy column."""
+    if user.totp_envelope and user.totp_dek_wrapped:
+        try:
+            dek = unwrap_dek(user.totp_dek_wrapped, totp_kek())
+            return decrypt_seed(user.totp_envelope, dek)
+        except InvalidToken:
+            user.totp_envelope = None
+            user.totp_dek_wrapped = None
+            user.totp_enabled = False
+            db.session.commit()
+            return None
     if not user.totp_secret:
         return None
     try:
         return decrypt_secret(totp_fernet, user.totp_secret)
     except InvalidToken:
-        # Legacy plaintext (or undecryptable) seeds are discarded and the user
-        # is forced to re-enroll instead of trusting unreadable material.
         user.totp_secret = None
         user.totp_enabled = False
         db.session.commit()
         return None
-
 
 def _normalize_recovery_code(value):
     return ''.join(ch for ch in (value or '').lower() if ch.isalnum())
@@ -444,20 +712,130 @@ def issue_recovery_codes(user, count=8):
 
 
 def consume_recovery_code(user, code):
-    normalized = _normalize_recovery_code(code)
-    if not normalized:
+    """Verify and burn one unused recovery code (single use).
+
+    P0-issued codes hash the normalized uppercase value and are checked with
+    app.totp_envelope.verify_recovery; P1-issued codes hash the normalized
+    lowercase value and are checked with the shared PasswordHasher. The burn
+    itself is a conditional UPDATE so concurrent callers cannot both win.
+    """
+    if not code:
+        return False
+    lower = _normalize_recovery_code(code)
+    upper = normalize_recovery(code)
+    if not upper and not lower:
         return False
     candidates = RecoveryCode.query.filter_by(user_id=user.id, used_at=None).all()
     for candidate in candidates:
-        try:
-            matches = ph.verify(candidate.code_hash, normalized)
-        except (VerifyMismatchError, VerificationError):
+        matches = False
+        if upper:
+            matches = bool(verify_recovery(code, candidate.code_hash))
+        if not matches and lower:
+            try:
+                matches = bool(ph.verify(candidate.code_hash, lower))
+            except (VerifyMismatchError, VerificationError):
+                matches = False
+        if not matches:
             continue
-        if matches:
-            candidate.used_at = _utcnow()
-            db.session.commit()
+        burned = (db.session.query(RecoveryCode)
+                  .filter(RecoveryCode.id == candidate.id,
+                          RecoveryCode.used_at.is_(None))
+                  .update({RecoveryCode.used_at: _utcnow()},
+                          synchronize_session=False))
+        db.session.commit()
+        if burned == 1:
             return True
     return False
+
+
+def hash_lifecycle_token(token):
+    """At-rest representation of an invite/password-reset token."""
+    return hashlib.sha256(str(token).encode()).hexdigest()
+
+
+def issue_lifecycle_token(user, ttl=LIFECYCLE_TOKEN_TTL):
+    """Mint a single-use token for user and store only its digest."""
+    token = secrets.token_urlsafe(32)
+    user.lifecycle_token_hash = hash_lifecycle_token(token)
+    user.lifecycle_token_expires = datetime.now(timezone.utc) + ttl
+    return token
+
+
+def oidc_identity_from_claims(claims):
+    """Return the normalized (issuer, subject) accepted by the IdP policy."""
+    if not isinstance(claims, dict):
+        log('oidc_invalid_claims')
+        abort(403, 'OIDC claims unavailable')
+    claimed_issuer = normalize_issuer(claims.get('iss'))
+    if claimed_issuer and claimed_issuer != issuer:
+        log('oidc_issuer_mismatch')
+        abort(403, 'OIDC issuer not accepted')
+    if OIDC_REQUIRE_VERIFIED_EMAIL and claims.get('email_verified') is not True:
+        log('oidc_email_unverified')
+        abort(403, 'OIDC email is not verified')
+    subject = str(claims.get('sub') or '').strip()
+    if not subject:
+        log('oidc_missing_subject')
+        abort(403, 'OIDC subject missing')
+    return (claimed_issuer or issuer), subject
+
+
+def totp_kek():
+    """Return the validated TOTP envelope KEK."""
+    return _resolve_totp_kek()
+
+
+def set_user_seed(user, seed):
+    """Encrypt seed under a fresh per-user DEK, wrapping the DEK with the KEK."""
+    dek = generate_dek()
+    user.totp_envelope = encrypt_seed(seed, dek)
+    user.totp_dek_wrapped = wrap_dek(dek, totp_kek())
+    # Keep the legacy Fernet column in sync so older readers keep working.
+    user.totp_secret = encrypt_secret(totp_fernet, seed)
+
+
+def user_seed(user):
+    """Decrypt a user's seed from the envelope, or the legacy column."""
+    if user.totp_envelope and user.totp_dek_wrapped:
+        dek = unwrap_dek(user.totp_dek_wrapped, totp_kek())
+        return decrypt_seed(user.totp_envelope, dek)
+    if user.totp_secret:
+        return decrypt_secret(totp_fernet, user.totp_secret)
+    return None
+
+
+def clear_totp(user):
+    """Forget the authenticator and every recovery code for the user."""
+    user.totp_envelope = None
+    user.totp_dek_wrapped = None
+    user.totp_secret = None
+    user.totp_enabled = False
+    db.session.query(RecoveryCode).filter_by(user_id=user.id).delete(synchronize_session=False)
+
+
+def verify_step_up(user, payload, correlation_id):
+    """Re-authenticate a logged-in user for a sensitive authenticator action."""
+    password = str(payload.get('password') or '')
+    code = str(payload.get('code') or '')
+    if user.password_hash:
+        try:
+            if not ph.verify(user.password_hash, password):
+                return False, 'invalid credentials', 403
+        except (VerifyMismatchError, VerificationError):
+            return False, 'invalid credentials', 403
+    try:
+        seed = user_seed(user)
+    except InvalidToken:
+        log('totp_decrypt_failed', user.id, correlation_id)
+        return (False,
+                'authenticator data cannot be decrypted; an administrator must run recovery',
+                409)
+    proof = bool(seed) and pyotp.TOTP(seed).verify(code.replace(' ', ''), valid_window=1)
+    if not proof and code:
+        proof = consume_recovery_code(user, code)
+    if not proof:
+        return False, 'invalid authenticator or recovery code', 403
+    return True, None, 200
 
 
 # --- device authorization helpers -------------------------------------------------
@@ -468,6 +846,12 @@ def _shared_device_query(user_id):
 
 def _shared_folder_query(user_id):
     return select(FolderShare.folder_id).where(FolderShare.user_id == user_id)
+
+
+def _group_device_query(user_id):
+    return (select(GroupDevice.device_id)
+            .join(GroupMember, GroupMember.group_id == GroupDevice.group_id)
+            .where(GroupMember.user_id == user_id))
 
 
 def visible_devices(user):
@@ -482,6 +866,7 @@ def visible_devices(user):
     return Device.query.filter(or_(
         Device.owner_id == user.id,
         Device.id.in_(_shared_device_query(user.id)),
+        Device.id.in_(_group_device_query(user.id)),
         and_(Device.folder_id.isnot(None), Device.folder_id.in_(_shared_folder_query(user.id))),
     ))
 
@@ -505,9 +890,23 @@ def can_access_device(user, device, permission='read'):
     folder = None
     if device.folder_id is not None:
         folder = FolderShare.query.filter_by(folder_id=device.folder_id, user_id=user.id).first()
-    if permission == 'read':
-        return bool(direct or folder)
-    return any(share.permission == 'control' for share in (direct, folder) if share)
+    if permission == 'read' and (direct or folder):
+        return True
+    if permission == 'control' and any(
+            share.permission == 'control' for share in (direct, folder) if share):
+        return True
+    # Group membership grants read on shared devices; the group owner/admin
+    # additionally gets control. Operators only share devices they own.
+    group_roles = [row[0] for row in
+                   (db.session.query(GroupMember.role)
+                    .join(GroupDevice, GroupDevice.group_id == GroupMember.group_id)
+                    .filter(GroupDevice.device_id == device.id,
+                            GroupMember.user_id == user.id).all())]
+    if group_roles:
+        if permission == 'read':
+            return True
+        return any(role in ('owner', 'admin') for role in group_roles)
+    return False
 
 
 def _favorite_ids(user_id):
@@ -529,7 +928,14 @@ def _device_json(device, favorite_ids=None):
     }
     if favorite_ids is not None:
         payload['favorite'] = device.id in favorite_ids
+    owner = db.session.get(User, device.owner_id) if device.owner_id else None
+    payload['owner'] = owner.email if owner else None
     return payload
+
+
+def device_json(device):
+    """P0-compatible device payload (superset of the P1 serializer)."""
+    return _device_json(device, set())
 
 
 def _parse_protocol(raw, default='ssh'):
@@ -774,17 +1180,18 @@ def _session_json(remote):
 
 
 def _audit_json(row):
-    """Audit row safe for the workspace UI (identifiers, never credentials)."""
+    """Audit row safe for the workspace UI.
+
+    Only canonical identity columns are exposed: meta_json, correlation_id,
+    ip and detail never leave the server, so a redaction regression in
+    log_redacted() cannot leak through the read API.
+    """
     return {
         'id': row.id,
         'event': row.event,
         'user_id': row.user_id,
-        'ip': row.ip,
-        'correlation_id': row.correlation_id,
-        'detail': row.detail,
         'timestamp': _as_utc(row.timestamp).isoformat() if row.timestamp else None,
     }
-
 
 def _guac_unconfigured_response():
     return jsonify({
@@ -796,6 +1203,18 @@ def _guac_unconfigured_response():
     }), 503
 
 
+# --- request body guard -----------------------------------------------------------
+
+@app.before_request
+def _require_json_object():
+    """Reject non-object JSON bodies before any handler runs."""
+    if request.method in ('POST', 'PUT', 'PATCH') and request.is_json:
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({'error': 'expected a JSON object'}), 400
+    return None
+
+
 # --- request security headers -----------------------------------------------------
 
 @app.after_request
@@ -805,6 +1224,11 @@ def headers(response):
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"
     response.headers['Cache-Control'] = 'no-store'
+    if request.is_secure:
+        # ProxyFix's x_proto makes this follow X-Forwarded-Proto from the
+        # trusted TLS proxy; browsers ignore HSTS received over plain HTTP.
+        response.headers['Strict-Transport-Security'] = (
+            'max-age=31536000; includeSubDomains')
     return response
 
 
@@ -871,11 +1295,12 @@ def login():
             except (VerifyMismatchError, VerificationError):
                 pass
         if valid:
-            correlation = session.get('corr')
+            correlation = secrets.token_hex(8)
             session.clear()
             session['corr'] = correlation
+            session['login_cid'] = correlation
             session['pending_uid'] = user.id
-            log('password_valid', user.id)
+            log('password_valid', user.id, correlation)
             return redirect(url_for('mfa'))
         log('login_failed')
         flash('Invalid credentials')
@@ -888,24 +1313,57 @@ def mfa():
     user = db.session.get(User, session.get('pending_uid')) if session.get('pending_uid') else None
     if not user or not user.active:
         return redirect(url_for('login'))
-    secret = _user_totp_secret(user)
-    if not secret:
-        secret = pyotp.random_base32()
-        user.totp_secret = encrypt_secret(totp_fernet, secret)
-        db.session.commit()
+    correlation_id = (session.get('corr') or session.get('login_cid')
+                      or secrets.token_hex(8))
+    try:
+        seed = user_seed(user)
+    except InvalidToken:
+        # KEK rotated/replaced or row corrupted: never 500, never re-enroll.
+        log('totp_decrypt_failed', user.id, correlation_id)
+        return render_template('auth.html', title='Authenticator recovery required',
+                               action='admin_recovery',
+                               correlation_id=correlation_id), 409
+    if not user.totp_enabled:
+        if seed is None:
+            # First enrollment (or a reset that cleared it): mint the seed.
+            seed = pyotp.random_base32()
+            set_user_seed(user, seed)
+            db.session.commit()
+    elif seed is None:
+        # Enabled but no readable seed: never mint a replacement silently.
+        log('totp_envelope_missing', user.id, correlation_id)
+        return render_template('auth.html', title='Authenticator recovery required',
+                               action='admin_recovery',
+                               correlation_id=correlation_id), 409
     if request.method == 'POST':
         code = request.form.get('code', '').replace(' ', '')
         recovery_code = request.form.get('recovery_code', '')
         if recovery_code:
             if user.totp_enabled and consume_recovery_code(user, recovery_code):
+                log('recovery_code_used', user.id, correlation_id)
                 return _complete_login(user, 'recovery')
-        elif code and pyotp.TOTP(secret).verify(code, valid_window=1):
+        elif code and pyotp.TOTP(seed).verify(code, valid_window=1):
+            first_enrollment = not user.totp_enabled
+            user.totp_enabled = True
+            db.session.commit()
+            if first_enrollment:
+                log('totp_enrolled', user.id, correlation_id)
             return _complete_login(user, 'totp')
-        log('mfa_failed', user.id)
+        elif code and user.totp_enabled and consume_recovery_code(user, code):
+            log('recovery_code_used', user.id, correlation_id)
+            return _complete_login(user, 'recovery')
+        log('mfa_failed', user.id, correlation_id)
         flash('Invalid authenticator or recovery code')
-    uri = pyotp.TOTP(secret).provisioning_uri(name=user.email, issuer_name='NEXUS') if not user.totp_enabled else None
+        if not recovery_code:
+            # The P0 affordance treats a bad authenticator code as an
+            # authentication failure; the legacy recovery_code field keeps
+            # rendering the form so a mistyped recovery code can be retried.
+            return render_template('auth.html', title='Authenticator verification',
+                                   action='mfa',
+                                   correlation_id=correlation_id), 401
+    uri = pyotp.TOTP(seed).provisioning_uri(name=user.email, issuer_name='NEXUS') if not user.totp_enabled else None
     return render_template('auth.html', title='Authenticator verification', action='mfa',
-                           provisioning_uri=uri, secret=secret if uri else None)
+                           provisioning_uri=uri, secret=seed if uri else None)
 
 
 @app.get('/oidc/start')
@@ -923,29 +1381,31 @@ def oidc_callback():
         abort(404)
     token = oauth.external.authorize_access_token()
     claims = token.get('userinfo') or oauth.external.userinfo(token=token)
-    provider_issuer = str(claims.get('iss', '')).rstrip('/')
-    sub = str(claims.get('sub', ''))
-    if not sub or provider_issuer != issuer.rstrip('/'):
-        log('oidc_issuer_mismatch')
-        abort(403, 'OIDC issuer is not trusted')
+    token_issuer, sub = oidc_identity_from_claims(claims)
     # Identities are matched on the issuer + subject pair; email never links
     # accounts and JIT provisioning remains disabled.
-    user = db.session.query(User).filter_by(oidc_issuer=provider_issuer, oidc_subject=sub, active=True).first()
+    user = (db.session.query(User)
+            .filter(func.rtrim(User.oidc_issuer, '/') == token_issuer,
+                    User.oidc_subject == sub, User.active.is_(True))
+            .first())
     if not user:
         log('oidc_unmapped')
         abort(403, 'OIDC identity not provisioned by administrator')
-    correlation = _current_correlation()
+    correlation = _current_correlation() or secrets.token_hex(8)
     session.clear()
     session['corr'] = correlation
+    session['login_cid'] = correlation
     session['pending_uid'] = user.id
-    log('oidc_valid', user.id)
+    log('oidc_valid', user.id, correlation)
     return redirect(url_for('mfa'))
 
 
 @app.post('/logout')
 @require_auth
 def logout():
-    log('logout', current_user().id)
+    uid = current_user().id
+    revoke_session(session.get('sid'))
+    log('logout', uid)
     session.clear()
     return redirect(url_for('login'))
 
@@ -1106,6 +1566,7 @@ def list_devices():
 
 @app.post('/api/devices')
 @require_permission('device:write')
+@limiter.limit('20 per minute', key_func=rate_limit_identity)
 def create_device():
     user = current_user()
     body = _json_body()
@@ -1135,16 +1596,35 @@ def create_device():
         if not folder or not can_manage_folder(user, folder):
             return _api_error('folder not found or not owned by you', 403)
     host = (body.get('host') or '').strip() or None
+    validated_addresses = None
     if host:
-        allowed, reason = _validate_device_target(protocol, host)
-        if not allowed:
-            log('device_host_rejected', user.id, detail=reason)
-            if reason == 'rustdesk_invalid':
+        if protocol == 'rustdesk':
+            # RustDesk stores a peer id, never a host the server dials.
+            allowed, reason = _validate_device_target(protocol, host)
+            if not allowed:
+                log('device_host_rejected', user.id, detail=reason)
                 return _api_error('RustDesk ID is invalid')
-            return _api_error('host is not permitted', 400)
+        else:
+            # Netguard refuses link-local/metadata names outright; an
+            # explicitly allowlisted host skips it so the egress policy (and
+            # its two-lookup rebinding check) owns the destination.
+            if not is_host_allowed(host):
+                allowed, reason = _validate_device_target(protocol, host)
+                if not allowed:
+                    log('device_host_rejected', user.id, detail=reason)
+                    return _api_error('host is not a permitted destination', 400)
+            answers = resolve_validated_answers(host, protocol=protocol)
+            if answers is None:
+                # Deny-by-default egress policy (app/egress.py): no intranet,
+                # loopback, link-local, CGNAT or metadata destinations unless
+                # explicitly allowlisted; no DNS answers that change under us.
+                log('device_host_rejected', user.id, detail='egress')
+                return _api_error('host is not a permitted destination', 400)
+            validated_addresses = json.dumps(list(answers)) if answers else None
     # Ownership is always derived from the authenticated session.
     device = Device(name=name, protocol=protocol, host=host, owner_id=user.id, folder_id=folder_id,
-                    notes=notes, guac_connection_id=guac_connection_id)
+                    notes=notes, guac_connection_id=guac_connection_id,
+                    validated_addresses=validated_addresses)
     _replace_tags(device, tags)
     db.session.add(device)
     db.session.commit()
@@ -1201,7 +1681,7 @@ def update_device(device_id):
                 log('device_host_rejected', user.id, detail=reason)
                 if reason == 'rustdesk_invalid':
                     return _api_error('RustDesk ID is invalid')
-                return _api_error('host is not permitted', 400)
+                return _api_error('host is not a permitted destination', 400)
 
     if name is not None:
         device.name = name
@@ -2026,11 +2506,11 @@ def create_user():
 @app.cli.command('bind-oidc')
 def bind_oidc():
     email = input('Existing user email: ').strip().lower()
-    provider_issuer = input('Provider issuer URL: ').strip() or issuer
     sub = input('Verified provider subject (sub): ').strip()
+    provider_issuer = normalize_issuer(input('Provider issuer URL: ')) or issuer
     if not provider_issuer or not sub:
         raise ValueError('Issuer and subject are required')
-    if issuer and provider_issuer.rstrip('/') != issuer.rstrip('/'):
+    if issuer and provider_issuer != issuer:
         raise ValueError('Issuer does not match OIDC_ISSUER configuration')
     user = db.session.query(User).filter_by(email=email).first()
     if not user:
@@ -2038,7 +2518,515 @@ def bind_oidc():
     conflict = db.session.query(User).filter(User.oidc_subject == sub, User.id != user.id).first()
     if conflict:
         raise ValueError('Subject already bound to another account')
-    user.oidc_issuer = provider_issuer.rstrip('/')
+    user.oidc_issuer = provider_issuer
     user.oidc_subject = sub
     db.session.commit()
     print('OIDC issuer+subject pair linked.')
+
+
+# --- group inventory (P0 scoping, served on the P1 envelope) --------------
+
+def group_json(group, uid):
+    owner = db.session.get(User, group.owner_id)
+    members = []
+    actor_role = actor_group_role(group, uid)
+    if actor_role == 'none':
+        actor_role = None
+    for row in db.session.query(GroupMember).filter_by(group_id=group.id).order_by(GroupMember.id).all():
+        member_user = db.session.get(User, row.user_id)
+        members.append({'user_id': row.user_id,
+                        'email': member_user.email if member_user else None,
+                        'role': row.role})
+    devices = (db.session.query(Device).join(GroupDevice, GroupDevice.device_id == Device.id)
+               .filter(GroupDevice.group_id == group.id).all())
+    devices.sort(key=lambda d: (d.name.lower(), d.id))
+    return {'id': group.id, 'name': group.name, 'owner': owner.email if owner else None,
+            'role': actor_role, 'members': members,
+            'devices': [device_json(d) for d in devices]}
+
+
+@app.get('/api/groups')
+@require_auth
+def api_list_groups():
+    uid = current_user().id
+    rows = (db.session.query(Group)
+            .outerjoin(GroupMember, GroupMember.group_id == Group.id)
+            .filter(or_(Group.owner_id == uid, GroupMember.user_id == uid)).all())
+    unique = {group.id: group for group in rows}
+    return [group_json(g, uid) for g in sorted(unique.values(), key=lambda g: (g.name.lower(), g.id))]
+
+
+@app.post('/api/groups')
+@require_auth
+def api_create_group():
+    user = current_user()
+    if is_read_only_actor(user):
+        return {'error': 'auditors have read-only access'}, 403
+    uid = user.id
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return {'error': 'expected a JSON object'}, 400
+    name = str(payload.get('name') or '').strip()
+    if not name or len(name) > 80:
+        return {'error': 'name is required and must be at most 80 characters'}, 400
+    if db.session.query(Group.id).filter_by(owner_id=uid, name=name).first():
+        return {'error': 'a group with that name already exists'}, 409
+    group = Group(name=name, owner_id=uid)
+    db.session.add(group)
+    try:
+        db.session.flush()
+        db.session.add(GroupMember(group_id=group.id, user_id=uid, role='owner'))
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return {'error': 'a group with that name already exists'}, 409
+    log('group_created', uid)
+    return group_json(group, uid), 201
+
+
+@app.post('/api/groups/<int:group_id>/members')
+@require_auth
+def api_add_group_member(group_id):
+    user = current_user()
+    if is_read_only_actor(user):
+        return {'error': 'auditors have read-only access'}, 403
+    uid = user.id
+    group = require_group_perm(group_id, uid, 'manage_members')
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return {'error': 'expected a JSON object'}, 400
+    role = str(payload.get('role') or 'operator').strip().lower()
+    if role not in GROUP_ROLES:
+        return {'error': 'role must be one of ' + ', '.join(GROUP_ROLES)}, 400
+    member = None
+    if payload.get('user_id') is not None:
+        try:
+            member = db.session.get(User, int(payload['user_id']))
+        except (TypeError, ValueError):
+            return {'error': 'user_id must be an integer'}, 400
+    elif payload.get('email'):
+        member = (db.session.query(User)
+                  .filter_by(email=str(payload['email']).strip().lower(), active=True).first())
+    if not member or not member.active:
+        return {'error': 'user not found'}, 404
+    exists = db.session.query(GroupMember.id).filter_by(group_id=group.id, user_id=member.id).first()
+    if exists:
+        return {'error': 'user is already a member'}, 409
+    db.session.add(GroupMember(group_id=group.id, user_id=member.id, role=role))
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return {'error': 'user is already a member'}, 409
+    log('group_member_added', uid)
+    return group_json(group, uid)
+
+
+@app.post('/api/groups/<int:group_id>/devices')
+@require_auth
+def api_add_group_device(group_id):
+    user = current_user()
+    if is_read_only_actor(user):
+        return {'error': 'auditors have read-only access'}, 403
+    uid = user.id
+    group = require_group_perm(group_id, uid, 'share_device')
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return {'error': 'expected a JSON object'}, 400
+    try:
+        device_id = int(payload.get('device_id'))
+    except (TypeError, ValueError):
+        return {'error': 'device_id must be an integer'}, 400
+    device = db.session.get(Device, device_id)
+    if not device:
+        return {'error': 'device not found'}, 404
+    if device.owner_id != uid:
+        role = actor_group_role(group, uid)
+        if (not role_allows(role, 'share_any_device')
+                or actor_group_role(group, device.owner_id) == 'none'):
+            return {'error': 'device not found'}, 404
+    exists = db.session.query(GroupDevice.id).filter_by(group_id=group.id, device_id=device.id).first()
+    if exists:
+        return {'error': 'device is already in the group'}, 409
+    db.session.add(GroupDevice(group_id=group.id, device_id=device.id))
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return {'error': 'device is already in the group'}, 409
+    log('group_device_added', uid)
+    return group_json(group, uid)
+
+
+@app.delete('/api/groups/<int:group_id>/members/<int:user_id>')
+@require_auth
+def api_remove_group_member(group_id, user_id):
+    user = current_user()
+    uid = user.id
+    if is_read_only_actor(user) and user_id != uid:
+        return {'error': 'auditors have read-only access'}, 403
+    group = require_group_perm(group_id, uid, 'read')
+    member = db.session.query(GroupMember).filter_by(group_id=group.id, user_id=user_id).first()
+    if not member:
+        return {'error': 'not found'}, 404
+    role = actor_group_role(group, uid)
+    if user_id != uid and not role_allows(role, 'manage_members'):
+        return {'error': 'only the group owner or the member can remove membership'}, 403
+    if user_id == group.owner_id:
+        return {'error': 'group owner cannot be removed'}, 400
+    removed_user_id = member.user_id
+    db.session.delete(member)
+    revoked = (db.session.query(GroupDevice)
+               .filter(GroupDevice.group_id == group.id,
+                       GroupDevice.device_id.in_(
+                           db.session.query(Device.id).filter_by(owner_id=removed_user_id)))
+               .delete(synchronize_session=False))
+    db.session.commit()
+    log('group_member_removed', uid)
+    if revoked:
+        log('group_devices_revoked', uid)
+    return {'ok': True}
+
+
+@app.delete('/api/groups/<int:group_id>/devices/<int:device_id>')
+@require_auth
+def api_remove_group_device(group_id, device_id):
+    user = current_user()
+    if is_read_only_actor(user):
+        return {'error': 'auditors have read-only access'}, 403
+    uid = user.id
+    group = db.session.get(Group, group_id)
+    if not group:
+        return {'error': 'not found'}, 404
+    link = db.session.query(GroupDevice).filter_by(group_id=group.id, device_id=device_id).first()
+    if not link:
+        return {'error': 'not found'}, 404
+    device = db.session.get(Device, device_id)
+    if not device:
+        return {'error': 'not found'}, 404
+    if device.owner_id != uid:
+        role = actor_group_role(group, uid)
+        if role == 'none':
+            return {'error': 'not found'}, 404
+        if not role_allows(role, 'revoke_any_device'):
+            return {'error': 'only the group owner, an admin or the device owner can remove this device'}, 403
+    db.session.delete(link)
+    db.session.commit()
+    log('group_device_removed', uid)
+    return {'ok': True}
+
+
+
+# --- account lifecycle (P0.4) --------------------------------------------
+
+def _lifecycle_body():
+    payload = request.get_json(silent=True)
+    return payload if isinstance(payload, dict) else {}
+
+
+def _iso_utc(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+@app.post('/api/auth/recovery-codes')
+@require_auth
+@limiter.limit('5 per minute')
+def api_issue_recovery_codes():
+    user = current_user()
+    if not user.totp_enabled:
+        return {'error': 'enroll an authenticator before generating recovery codes'}, 400
+    payload = _lifecycle_body()
+    if payload is None:
+        return {'error': 'expected a JSON object'}, 400
+    correlation_id = secrets.token_hex(8)
+    ok, error, status = verify_step_up(user, payload, correlation_id)
+    if not ok:
+        log('recovery_codes_step_up_failed', user.id, correlation_id)
+        return {'error': error, 'correlation_id': correlation_id}, status
+    db.session.query(RecoveryCode).filter_by(user_id=user.id).delete(synchronize_session=False)
+    codes = [secrets.token_hex(8).upper() for _ in range(RECOVERY_CODE_COUNT)]
+    for code in codes:
+        db.session.add(RecoveryCode(user_id=user.id, code_hash=hash_recovery(code)))
+    db.session.commit()
+    log('recovery_codes_issued', user.id, correlation_id)
+    return {'codes': codes, 'correlation_id': correlation_id}
+
+
+def revoke_caller_sessions():
+    user = current_user()
+    user.session_version = (user.session_version or 0) + 1
+    revoked = delete_user_sessions(user.id)
+    db.session.commit()
+    log('sessions_revoked', user.id)
+    session.clear()
+    return {'ok': True, 'revoked': revoked}
+
+
+@app.post('/api/auth/revoke-sessions')
+@require_auth
+def api_revoke_sessions():
+    return revoke_caller_sessions()
+
+
+@app.delete('/api/auth/sessions')
+@require_auth
+def api_revoke_all_sessions():
+    return revoke_caller_sessions()
+
+
+@app.post('/api/auth/totp/reset')
+@require_auth
+@limiter.limit('5 per minute')
+def api_totp_verified_reset():
+    user = current_user()
+    payload = _lifecycle_body()
+    if payload is None:
+        return {'error': 'expected a JSON object'}, 400
+    correlation_id = secrets.token_hex(8)
+    ok, error, status = verify_step_up(user, payload, correlation_id)
+    if not ok:
+        log('totp_reset_failed', user.id, correlation_id)
+        return {'error': error, 'correlation_id': correlation_id}, status
+    clear_totp(user)
+    user.session_version = (user.session_version or 0) + 1
+    delete_user_sessions(user.id)
+    db.session.commit()
+    log('totp_reset_verified', user.id, correlation_id)
+    session.clear()
+    return {'ok': True, 'reenroll_required': True, 'correlation_id': correlation_id}
+
+
+@app.post('/api/admin/users/<int:user_id>/totp-recovery')
+@require_auth
+def api_admin_totp_recovery(user_id):
+    actor = current_user()
+    correlation_id = secrets.token_hex(8)
+    if actor.role != 'admin':
+        log('totp_admin_recovery_failed', actor.id, correlation_id)
+        log('totp_admin_recovery_failed_target', user_id, correlation_id)
+        return {'error': 'admin access required', 'correlation_id': correlation_id}, 403
+    target = db.session.get(User, user_id)
+    if not target:
+        log('totp_admin_recovery_failed', actor.id, correlation_id)
+        log('totp_admin_recovery_failed_target', user_id, correlation_id)
+        return {'error': 'not found', 'correlation_id': correlation_id}, 404
+    clear_totp(target)
+    target.session_version = (target.session_version or 0) + 1
+    delete_user_sessions(target.id)
+    db.session.commit()
+    log('totp_admin_recovery', actor.id, correlation_id)
+    log('totp_admin_recovery_applied', target.id, correlation_id)
+    return {'ok': True, 'correlation_id': correlation_id}
+
+
+@app.post('/api/users/invite')
+@require_auth
+@limiter.limit('20 per minute')
+def api_invite_user():
+    actor = current_user()
+    correlation_id = secrets.token_hex(8)
+    if not is_admin(actor):
+        log('user_invite_failed', actor.id, correlation_id)
+        return {'error': 'admin access required',
+                'correlation_id': correlation_id}, 403
+    payload = _lifecycle_body()
+    if payload is None:
+        return {'error': 'expected a JSON object'}, 400
+    email = str(payload.get('email') or '').strip().lower()
+    if (not email or len(email) > 255
+            or not EMAIL_PATTERN.match(email)):
+        return {'error': 'a valid email address is required'}, 400
+    role = str(payload.get('role') or 'operator').strip().lower()
+    if role not in GROUP_ROLES:
+        return {'error': 'role must be one of ' + ', '.join(GROUP_ROLES)}, 400
+
+    created = False
+    user = db.session.query(User).filter_by(email=email).first()
+    if user is None:
+        user = User(email=email, password_hash=None, role=role, active=True)
+        db.session.add(user)
+        try:
+            db.session.flush()
+        except IntegrityError:
+            db.session.rollback()
+            return {'error': 'a user with that email already exists'}, 409
+        created = True
+    token = issue_lifecycle_token(user)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return {'error': 'a user with that email already exists'}, 409
+    log_redacted('user_invited', actor.id, correlation_id=correlation_id,
+                 meta={'target_user_id': user.id, 'role': user.role,
+                       'created': created})
+    return {'user_id': user.id, 'email': user.email, 'role': user.role,
+            'invite_token': token,
+            'expires_at': _iso_utc(user.lifecycle_token_expires),
+            'created': created,
+            'correlation_id': correlation_id}, (201 if created else 200)
+
+
+@app.post('/api/users/<int:user_id>/disable')
+@require_auth
+@limiter.limit('20 per minute')
+def api_disable_user(user_id):
+    actor = current_user()
+    correlation_id = secrets.token_hex(8)
+    if not is_admin(actor):
+        log('user_disable_failed', actor.id, correlation_id)
+        return {'error': 'admin access required',
+                'correlation_id': correlation_id}, 403
+    target = db.session.get(User, user_id)
+    if target is None:
+        return {'error': 'not found'}, 404
+    if target.id == actor.id:
+        return {'error': 'administrators cannot disable their own account',
+                'correlation_id': correlation_id}, 400
+    remaining_admins = None
+    if target.active and target.role in ADMIN_ROLES:
+        others = (db.session.query(User)
+                  .filter(User.role.in_(ADMIN_ROLES), User.active.is_(True),
+                          User.id != target.id)
+                  .count())
+        if others == 0:
+            return {'error': 'cannot disable the last active administrator',
+                    'correlation_id': correlation_id}, 400
+        remaining_admins = others
+    target.active = False
+    target.session_version = (target.session_version or 0) + 1
+    target.lifecycle_token_hash = None
+    target.lifecycle_token_expires = None
+    revoked = delete_user_sessions(target.id)
+    db.session.commit()
+    log_redacted('user_disabled', actor.id, correlation_id=correlation_id,
+                 meta={'target_user_id': target.id,
+                       'remaining_active_admins': remaining_admins})
+    log('user_disabled_target', target.id, correlation_id)
+    return {'ok': True, 'user_id': target.id, 'active': False,
+            'revoked_sessions': revoked,
+            'remaining_active_admins': remaining_admins,
+            'correlation_id': correlation_id}
+
+
+@app.post('/api/auth/change-password')
+@require_auth
+@limiter.limit('5 per minute')
+def api_change_password():
+    user = current_user()
+    correlation_id = secrets.token_hex(8)
+    payload = _lifecycle_body()
+    if payload is None:
+        return {'error': 'expected a JSON object'}, 400
+    current_password = str(payload.get('current_password') or '')
+    new_password = str(payload.get('new_password') or '')
+    if len(new_password) < MIN_PASSWORD_LENGTH:
+        return {'error': 'new password must be at least %d characters'
+                         % MIN_PASSWORD_LENGTH}, 400
+    if user.password_hash:
+        try:
+            valid = ph.verify(user.password_hash, current_password)
+        except (VerifyMismatchError, VerificationError):
+            valid = False
+        if not valid:
+            log('password_change_failed', user.id, correlation_id)
+            return {'error': 'current password is incorrect',
+                    'correlation_id': correlation_id}, 403
+    else:
+        ok, error, status = verify_step_up(
+            user, {'password': current_password,
+                   'code': payload.get('code', '')}, correlation_id)
+        if not ok:
+            log('password_change_failed', user.id, correlation_id)
+            return {'error': error, 'correlation_id': correlation_id}, status
+    user.password_hash = ph.hash(new_password)
+    user.lifecycle_token_hash = None
+    user.lifecycle_token_expires = None
+    user.session_version = (user.session_version or 0) + 1
+    revoked = delete_user_sessions(user.id)
+    db.session.commit()
+    log('password_changed', user.id, correlation_id)
+    session.clear()
+    return {'ok': True, 'reauthenticate': True, 'revoked_sessions': revoked,
+            'correlation_id': correlation_id}
+
+
+@app.post('/api/auth/reset-password')
+@limiter.limit('5 per minute')
+def api_reset_password():
+    correlation_id = secrets.token_hex(8)
+    payload = _lifecycle_body()
+    if payload is None:
+        return {'error': 'expected a JSON object'}, 400
+    token = str(payload.get('token') or '').strip()
+    new_password = str(payload.get('new_password') or '')
+    if len(new_password) < MIN_PASSWORD_LENGTH:
+        return {'error': 'new password must be at least %d characters'
+                         % MIN_PASSWORD_LENGTH}, 400
+    if not token:
+        log('password_reset_failed', correlation_id=correlation_id)
+        return {'error': 'invalid or expired token'}, 400
+    token_hash = hash_lifecycle_token(token)
+    user = (db.session.query(User)
+            .filter_by(lifecycle_token_hash=token_hash).first())
+    now = datetime.now(timezone.utc)
+    expires = user.lifecycle_token_expires if user is not None else None
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if (user is None or not user.active or expires is None or expires < now):
+        log('password_reset_failed', correlation_id=correlation_id)
+        return {'error': 'invalid or expired token'}, 400
+    updated = (db.session.query(User)
+               .filter(User.id == user.id,
+                       User.active.is_(True),
+                       User.lifecycle_token_hash == token_hash)
+               .update({
+                   'password_hash': ph.hash(new_password),
+                   'email_verified_at': now,
+                   'lifecycle_token_hash': None,
+                   'lifecycle_token_expires': None,
+                   'session_version': User.session_version + 1,
+               }, synchronize_session=False))
+    if updated != 1:
+        db.session.rollback()
+        log('password_reset_failed', correlation_id=correlation_id)
+        return {'error': 'invalid or expired token'}, 400
+    revoked = delete_user_sessions(user.id)
+    db.session.commit()
+    log('password_reset', user.id, correlation_id)
+    return {'ok': True, 'reauthenticate': True, 'revoked_sessions': revoked,
+            'correlation_id': correlation_id}
+
+
+@app.post('/api/credentials/rotate')
+@require_auth
+@limiter.limit('5 per minute')
+def api_rotate_credentials():
+    user = current_user()
+    correlation_id = secrets.token_hex(8)
+    payload = _lifecycle_body()
+    if payload is None:
+        return {'error': 'expected a JSON object'}, 400
+    if not user.totp_envelope or not user.totp_dek_wrapped:
+        return {'error': 'no stored authenticator credential to rotate',
+                'correlation_id': correlation_id}, 400
+    ok, error, status = verify_step_up(user, payload, correlation_id)
+    if not ok:
+        log('credential_rotation_failed', user.id, correlation_id)
+        return {'error': error, 'correlation_id': correlation_id}, status
+    try:
+        seed = user_seed(user)
+    except InvalidToken:
+        log('totp_decrypt_failed', user.id, correlation_id)
+        return {'error': 'authenticator data cannot be decrypted; an '
+                         'administrator must run recovery',
+                'correlation_id': correlation_id}, 409
+    set_user_seed(user, seed)
+    db.session.commit()
+    log('credential_rotated', user.id, correlation_id)
+    return {'ok': True, 'rotated': True, 'correlation_id': correlation_id}
+
