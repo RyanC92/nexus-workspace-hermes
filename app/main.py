@@ -167,6 +167,12 @@ app.config.update(
     # Production forces Secure even when the variable is unset; only an
     # explicit 0 (loopback HTTP development) disables it.
     SESSION_COOKIE_SECURE=(os.environ.get('NEXUS_SECURE_COOKIES', '1') != '0'),
+    # Pin the scheme Flask uses for absolute URLs built outside a request
+    # (CLI, background work, any url_for(..., _external=True) with no live
+    # request to borrow a scheme from), so a production build never emits
+    # http://. In-request URLs - including the OIDC redirect in /oidc/start -
+    # take request.scheme, which ProxyFix derives from X-Forwarded-Proto.
+    # Development keeps Flask's http default: local sign-in has no cert.
     PREFERRED_URL_SCHEME='https' if PRODUCTION else 'http',
     PERMANENT_SESSION_LIFETIME=3600,
     SESSION_ABSOLUTE_TIMEOUT=_bounded_int_env('NEXUS_SESSION_ABSOLUTE_TIMEOUT', 43200, 1),

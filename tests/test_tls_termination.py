@@ -1,10 +1,15 @@
-"""Task 1: Caddy TLS termination in front of NEXUS.
+"""Caddy TLS termination in front of NEXUS, and the app contract behind it.
 
-The app already forces Secure cookies in production, trusts exactly one proxy
-hop (ProxyFix) and serves HSTS, but nothing terminated TLS in the deployed
-composition. These checks pin the termination layer: a Caddy service on the
-frontend network only, loopback-published ports, and a reverse proxy that sets
-X-Forwarded-Proto=https so the application's proxy assumptions hold.
+The termination layer: a Caddy service on the frontend network only,
+loopback-published ports, and a reverse proxy that sets X-Forwarded-Proto=https
+so the application's proxy assumptions hold. The application contract: HSTS
+follows the forwarded scheme (ProxyFix, one trusted hop) and production pins
+PREFERRED_URL_SCHEME so absolute URLs never fall back to http. Secure cookies
+and the rest of the abuse-control contract are covered by tests/test_abuse.py.
+
+Compose/Caddyfile checks read the files as text. The runtime checks below import
+the app and use the app_ctx/client fixtures (isolated SQLite, same pattern as
+the other test modules).
 
 The suite deliberately avoids PyYAML: it is not a runtime dependency and CI
 installs only requirements.lock and pytest, so compose.yaml is inspected as
@@ -16,20 +21,33 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
-# Configure the app before importing it (same isolated-sqlite pattern as the
-# other test modules; tests/conftest.py supplies the egress allowlist). The
-# text-only checks above need no app, the https-path checks below do.
-os.environ.setdefault(
-    'DATABASE_URL',
-    'sqlite:///' + os.path.join(tempfile.mkdtemp(prefix='nexus-tls-tests-'),
-                                'test.sqlite'))
-os.environ.setdefault('NEXUS_SECRET_KEY', 'test-secret-key-not-for-production')
-os.environ.setdefault('NEXUS_SECURE_COOKIES', '0')
-# This module runs the app in its development shape unless a subprocess
-# explicitly asks for production (see the PREFERRED_URL_SCHEME check).
-os.environ.pop('NEXUS_ENV', None)
+# Configure the app before importing it, mirroring the other test modules.
+_TEST_DIR = tempfile.mkdtemp(prefix='nexus-tls-tests-')
+# Never trust an ambient DATABASE_URL: importing app.main runs create_all() and
+# the fixtures run drop_all(), so a shell pointing at a real deployment would be
+# destructive. Use the isolated tmp SQLite DB unless NEXUS_TEST_DATABASE_URL
+# explicitly opts in, and only for SQLite or a loopback *_test/*_parity database.
+_TEST_DATABASE_URL = os.environ.get('NEXUS_TEST_DATABASE_URL', '').strip()
+if _TEST_DATABASE_URL:
+    _parsed = urlparse(_TEST_DATABASE_URL)
+    _db_name = _parsed.path.lstrip('/')
+    if not (_parsed.scheme.startswith('sqlite')
+            or (_parsed.hostname in ('127.0.0.1', 'localhost', '::1')
+                and _db_name.endswith(('_test', '_parity')))):
+        raise RuntimeError(
+            'NEXUS_TEST_DATABASE_URL must be sqlite or a loopback database '
+            'named *_test/*_parity; got %r' % _TEST_DATABASE_URL)
+    os.environ['DATABASE_URL'] = _TEST_DATABASE_URL
+else:
+    os.environ['DATABASE_URL'] = 'sqlite:///' + os.path.join(_TEST_DIR, 'test.sqlite')
+os.environ['NEXUS_SECRET_KEY'] = 'test-secret-key-not-for-production'
+os.environ['NEXUS_SECURE_COOKIES'] = '0'
 os.environ.pop('OIDC_ISSUER', None)
+# Development/test default: no shared store configured, one trusted proxy hop.
+os.environ.pop('RATELIMIT_STORAGE_URI', None)
+os.environ.pop('NEXUS_TRUSTED_PROXY_HOPS', None)
 
 import pytest  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
@@ -178,7 +196,10 @@ def client(app_ctx):
     return flask_app.test_client()
 
 
-def test_https_via_proxy_sets_secure_and_hsts(client):
+def test_https_via_proxy_sets_hsts(client):
+    # HSTS only: this GET / redirects (302) without changing the session, so
+    # there is no Set-Cookie to inspect. The Secure-cookie contract lives in
+    # tests/test_abuse.py::test_production_forces_secure_cookies.
     r = client.get("/", base_url="https://localhost/")
     assert "max-age=31536000" in r.headers.get("Strict-Transport-Security", "")
 
@@ -192,23 +213,51 @@ def test_forwarded_proto_sets_hsts_on_plain_http_request(client):
     assert "max-age=31536000" in r.headers.get("Strict-Transport-Security", "")
 
 
-def test_production_pins_https_for_external_urls(tmp_path):
-    # url_for(..., _external=True) builds the OIDC callback URL. Production
-    # must emit https even where no request scheme is available to borrow.
-    assert flask_app.config['PREFERRED_URL_SCHEME'] == 'http'
+# PREFERRED_URL_SCHEME only applies outside a request context: in-request
+# external URLs take request.scheme, which ProxyFix derives from
+# X-Forwarded-Proto. SERVER_NAME gives url_for() a host to build with in a
+# fresh interpreter, so the assertions below prove the emitted URL, not a
+# configuration literal.
+_URL_FOR_EXTERNAL = (
+    'from app.main import app\n'
+    'app.config["SERVER_NAME"] = "nexus.example"\n'
+    'with app.app_context():\n'
+    '    print(app.url_for("login", _external=True))\n')
+
+
+def _external_url_subprocess(tmp_path, name, production):
     env = dict(os.environ)
     env.update({
-        'NEXUS_ENV': 'production',
+        'DATABASE_URL': 'sqlite:///' + str(tmp_path / (name + '.sqlite')),
         'NEXUS_SECRET_KEY': 'test-secret-key-not-for-production',
-        'NEXUS_TOTP_KEK': Fernet.generate_key().decode(),
-        'DATABASE_URL': 'sqlite:///' + str(tmp_path / 'prod.sqlite'),
-        'RATELIMIT_STORAGE_URI': 'redis://localhost:6379/0',
     })
-    env.pop('NEXUS_SECURE_COOKIES', None)
-    out = subprocess.run(
-        [sys.executable, '-c',
-         'from app.main import app\n'
-         'print(app.config["PREFERRED_URL_SCHEME"])'],
-        cwd=str(ROOT), env=env, capture_output=True, text=True)
-    assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == 'https'
+    env.pop('NEXUS_TRUSTED_PROXY_HOPS', None)
+    if production:
+        env.update({
+            'NEXUS_ENV': 'production',
+            'NEXUS_TOTP_KEK': Fernet.generate_key().decode(),
+            # Import-time gate: production refuses memory://. Nothing dials it.
+            'RATELIMIT_STORAGE_URI': 'redis://127.0.0.1:1/0',
+        })
+        # Production must force Secure regardless of this escape hatch.
+        env.pop('NEXUS_SECURE_COOKIES', None)
+    else:
+        env.pop('NEXUS_ENV', None)
+        env.pop('NEXUS_TOTP_KEK', None)
+        env.pop('RATELIMIT_STORAGE_URI', None)
+        env['NEXUS_SECURE_COOKIES'] = '0'
+    return subprocess.run([sys.executable, '-c', _URL_FOR_EXTERNAL],
+                          cwd=str(ROOT), env=env, capture_output=True,
+                          text=True, timeout=60)
+
+
+def test_production_builds_external_urls_as_https(tmp_path):
+    result = _external_url_subprocess(tmp_path, 'prod', production=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'https://nexus.example/login'
+
+
+def test_development_keeps_external_urls_http(tmp_path):
+    result = _external_url_subprocess(tmp_path, 'dev', production=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'http://nexus.example/login'
