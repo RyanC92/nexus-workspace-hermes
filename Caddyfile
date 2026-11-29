@@ -20,8 +20,11 @@
 
 # No scheme: Caddy enables automatic HTTPS, serving 443 and redirecting 80.
 {$DOMAIN:localhost} {
-	encode zstd gzip
-
+	# Response compression is deliberately OFF: CSRF tokens render in the same
+	# responses as reflected login/flash input and Cache-Control: no-store does
+	# not opt out, so compression is the BREACH precondition. Only re-enable it
+	# for a path scope that never carries secrets, with the acceptance recorded
+	# in docs/threat-model.md.
 	reverse_proxy nexus:8080 {
 		# NEXUS builds redirects, absolute URLs and Secure cookies from these
 		# headers, and ProxyFix trusts exactly one hop

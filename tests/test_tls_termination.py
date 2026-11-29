@@ -99,6 +99,17 @@ def test_caddyfile_terminates_tls_and_forwards_https():
         'Caddy rejects an empty email argument; keep a parseable default')
 
 
+def test_caddyfile_does_not_compress_authenticated_responses():
+    # CSRF tokens and reflected login/flash input share responses, and
+    # Cache-Control: no-store does not opt out of compression - the BREACH
+    # precondition. The edge must not compress unless that is accepted.
+    caddyfile = CADDYFILE_PATH.read_text()
+    directives = '\n'.join(
+        line for line in caddyfile.splitlines()
+        if not line.lstrip().startswith('#'))
+    assert 'encode' not in directives
+
+
 def test_tls_proxy_mounts_caddyfile_read_only_and_keeps_state():
     block = _tls_proxy_block()
     assert './Caddyfile:/etc/caddy/Caddyfile:ro' in block
