@@ -167,6 +167,7 @@ app.config.update(
     # Production forces Secure even when the variable is unset; only an
     # explicit 0 (loopback HTTP development) disables it.
     SESSION_COOKIE_SECURE=(os.environ.get('NEXUS_SECURE_COOKIES', '1') != '0'),
+    PREFERRED_URL_SCHEME='https' if PRODUCTION else 'http',
     PERMANENT_SESSION_LIFETIME=3600,
     SESSION_ABSOLUTE_TIMEOUT=_bounded_int_env('NEXUS_SESSION_ABSOLUTE_TIMEOUT', 43200, 1),
     WTF_CSRF_TIME_LIMIT=3600,

@@ -10,8 +10,31 @@ The suite deliberately avoids PyYAML: it is not a runtime dependency and CI
 installs only requirements.lock and pytest, so compose.yaml is inspected as
 text like tests/test_migrations.py does.
 """
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+
+# Configure the app before importing it (same isolated-sqlite pattern as the
+# other test modules; tests/conftest.py supplies the egress allowlist). The
+# text-only checks above need no app, the https-path checks below do.
+os.environ.setdefault(
+    'DATABASE_URL',
+    'sqlite:///' + os.path.join(tempfile.mkdtemp(prefix='nexus-tls-tests-'),
+                                'test.sqlite'))
+os.environ.setdefault('NEXUS_SECRET_KEY', 'test-secret-key-not-for-production')
+os.environ.setdefault('NEXUS_SECURE_COOKIES', '0')
+# This module runs the app in its development shape unless a subprocess
+# explicitly asks for production (see the PREFERRED_URL_SCHEME check).
+os.environ.pop('NEXUS_ENV', None)
+os.environ.pop('OIDC_ISSUER', None)
+
+import pytest  # noqa: E402
+from cryptography.fernet import Fernet  # noqa: E402
+
+from app.main import app as flask_app, db  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = (ROOT / 'compose.yaml').read_text()
@@ -136,3 +159,56 @@ def test_existing_proxy_assumptions_are_not_regressed():
     assert 'NEXUS_SECURE_COOKIES: ${NEXUS_SECURE_COOKIES:-1}' in nexus
     assert 'NEXUS_TRUSTED_PROXY_HOPS: ${NEXUS_TRUSTED_PROXY_HOPS:-1}' in nexus
     assert '127.0.0.1:8080:8080' in nexus
+
+
+# --- application contract behind the proxy --------------------------------
+
+@pytest.fixture()
+def app_ctx():
+    with flask_app.app_context():
+        db.drop_all()
+        db.create_all()
+        yield
+        db.session.remove()
+        db.drop_all()
+
+
+@pytest.fixture()
+def client(app_ctx):
+    return flask_app.test_client()
+
+
+def test_https_via_proxy_sets_secure_and_hsts(client):
+    r = client.get("/", base_url="https://localhost/")
+    assert "max-age=31536000" in r.headers.get("Strict-Transport-Security", "")
+
+
+def test_forwarded_proto_sets_hsts_on_plain_http_request(client):
+    # Caddy forwards plain HTTP to nexus:8080 with X-Forwarded-Proto=https.
+    # ProxyFix (one trusted hop) must make the request look secure so the
+    # HSTS header is emitted on the response the browser actually receives.
+    r = client.get("/", headers={"X-Forwarded-Proto": "https"},
+                   base_url="http://localhost/")
+    assert "max-age=31536000" in r.headers.get("Strict-Transport-Security", "")
+
+
+def test_production_pins_https_for_external_urls(tmp_path):
+    # url_for(..., _external=True) builds the OIDC callback URL. Production
+    # must emit https even where no request scheme is available to borrow.
+    assert flask_app.config['PREFERRED_URL_SCHEME'] == 'http'
+    env = dict(os.environ)
+    env.update({
+        'NEXUS_ENV': 'production',
+        'NEXUS_SECRET_KEY': 'test-secret-key-not-for-production',
+        'NEXUS_TOTP_KEK': Fernet.generate_key().decode(),
+        'DATABASE_URL': 'sqlite:///' + str(tmp_path / 'prod.sqlite'),
+        'RATELIMIT_STORAGE_URI': 'redis://localhost:6379/0',
+    })
+    env.pop('NEXUS_SECURE_COOKIES', None)
+    out = subprocess.run(
+        [sys.executable, '-c',
+         'from app.main import app\n'
+         'print(app.config["PREFERRED_URL_SCHEME"])'],
+        cwd=str(ROOT), env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == 'https'
