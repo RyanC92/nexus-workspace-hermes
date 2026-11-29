@@ -105,6 +105,48 @@ def test_csp_has_no_unsafe_inline(client):
     assert "frame-ancestors 'none'" in csp
 
 
+def test_csp_is_strict_when_native_remote_is_unset(
+        client, monkeypatch, expected_csp_disabled):
+    """The default deployment grants no wasm compilation token."""
+    monkeypatch.delenv('NEXUS_NATIVE_REMOTE_ENABLED', raising=False)
+    for path in ('/healthz', '/login'):
+        csp = client.get(path).headers['Content-Security-Policy']
+        assert csp == expected_csp_disabled
+        assert "script-src 'self';" in csp
+        assert "'wasm-unsafe-eval'" not in csp
+        assert "'unsafe-eval'" not in csp
+
+
+def test_csp_is_strict_when_native_remote_is_explicitly_off(
+        client, monkeypatch, expected_csp_disabled):
+    """An explicit falsy flag value keeps the same strict header."""
+    for value in ('0', 'false', 'no', 'off', ''):
+        monkeypatch.setenv('NEXUS_NATIVE_REMOTE_ENABLED', value)
+        csp = client.get('/healthz').headers['Content-Security-Policy']
+        assert csp == expected_csp_disabled
+        assert "'wasm-unsafe-eval'" not in csp
+
+
+def test_workspace_page_csp_is_strict_when_native_remote_is_off(
+        client, monkeypatch, expected_csp_disabled):
+    monkeypatch.setenv('NEXUS_NATIVE_REMOTE_ENABLED', '0')
+    login(client, make_user('csp-off@example.com'))
+    csp = client.get('/').headers['Content-Security-Policy']
+    assert csp == expected_csp_disabled
+    assert "'wasm-unsafe-eval'" not in csp
+    assert "'unsafe-inline'" not in csp
+
+
+def test_csp_adds_wasm_only_when_native_remote_is_on(
+        client, monkeypatch, expected_csp_enabled):
+    monkeypatch.setenv('NEXUS_NATIVE_REMOTE_ENABLED', '1')
+    csp = client.get('/healthz').headers['Content-Security-Policy']
+    assert csp == expected_csp_enabled
+    assert "script-src 'self' 'wasm-unsafe-eval';" in csp
+    assert "'unsafe-inline'" not in csp
+    assert "'unsafe-eval'" not in csp
+
+
 def test_csp_has_no_unsafe_inline_on_auth_and_error_pages(client):
     for path, expected in (('/login', 200), ('/does-not-exist', 404)):
         response = client.get(path)

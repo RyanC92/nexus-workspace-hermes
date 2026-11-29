@@ -50,6 +50,12 @@ services:
       GUAC_ADMIN_USER: ${GUAC_ADMIN_USER:-}
       GUAC_ADMIN_PASS: ${GUAC_ADMIN_PASS:-}
       GUAC_TOKEN_TTL: ${GUAC_TOKEN_TTL:-60}
+      # Native RDP/VNC viewer gateway (flag-gated). The flag defaults to 0 and
+      # an empty credential store carries nothing for the handshake to use;
+      # the Guacamole path above is unaffected and keeps working.
+      NEXUS_NATIVE_REMOTE_ENABLED: ${NEXUS_NATIVE_REMOTE_ENABLED:-0}
+      NEXUS_RDP_CREDENTIALS: ${NEXUS_RDP_CREDENTIALS:-}
+      NEXUS_VNC_CREDENTIALS: ${NEXUS_VNC_CREDENTIALS:-}
     # UID 10001 is the nexus user created in the Dockerfile.
     user: "10001"
     read_only: true

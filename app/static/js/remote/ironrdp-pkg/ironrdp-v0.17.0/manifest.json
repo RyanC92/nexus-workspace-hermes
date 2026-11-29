@@ -1,0 +1,7 @@
+{
+  "pin": "ironrdp-v0.17.0",
+  "status": "stub",
+  "note": "Task 8 replaces this stub with the reproducible IronRDP dist build.",
+  "entry": "ironrdp-stub.js",
+  "wasm": "ironrdp-stub.wasm"
+}

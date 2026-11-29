@@ -8,9 +8,12 @@ from alembic import context
 # Alembic Config object, which provides access to the values in alembic.ini.
 config = context.config
 
-# Interpret the config file for Python logging.
+# Interpret the config file for Python logging. disable_existing_loggers=False
+# keeps application loggers alive when 'flask db upgrade' runs in-process
+# (test fixtures, CLI shell); the default would silence app.* for the rest of
+# the process.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 logger = logging.getLogger('alembic.env')
 
 

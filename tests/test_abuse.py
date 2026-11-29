@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -48,7 +49,10 @@ os.environ['NEXUS_SECRET_KEY'] = 'test-secret-key-not-for-production'
 os.environ['NEXUS_SECURE_COOKIES'] = '0'
 os.environ.pop('OIDC_ISSUER', None)
 # Development/test default: no shared store configured, one trusted proxy hop.
+# REDIS_URL is the other spelling app.main reads for the limiter, so an
+# exported one would silently point this module's own app at a real Redis.
 os.environ.pop('RATELIMIT_STORAGE_URI', None)
+os.environ.pop('REDIS_URL', None)
 os.environ.pop('NEXUS_TRUSTED_PROXY_HOPS', None)
 
 import pytest  # noqa: E402
@@ -212,12 +216,31 @@ def test_two_workers_share_one_rate_limit_budget(monkeypatch):
     assert worker_b.post('/login').status_code == 429
 
 
+# Startup policy comes from the test's own environment, never the developer's
+# shell. An exported RATELIMIT_STORAGE_URI/REDIS_URL would hand the production
+# fail-closed test a shared backend (turning its expected refusal into a pass),
+# and an exported *PASSWORD could fail the secret policy for an unrelated
+# reason. Each test sets what it needs through extra_env.
+_AMBIENT_POLICY_ENV = (
+    'RATELIMIT_STORAGE_URI',
+    'REDIS_URL',
+    'REDIS_PASSWORD',
+    'POSTGRES_PASSWORD',
+    'NEXUS_ENV',
+    'NEXUS_SECURE_COOKIES',
+    'NEXUS_TRUSTED_PROXY_HOPS',
+)
+
+
 def _python_env(tmp_path, name):
     env = os.environ.copy()
+    for var in _AMBIENT_POLICY_ENV:
+        env.pop(var, None)
     env.update({
         'DATABASE_URL': 'sqlite:///' + str(tmp_path / (name + '.sqlite')),
         'NEXUS_SECRET_KEY': 'x' * 32,
         'NEXUS_TOTP_KEK': Fernet.generate_key().decode(),
+        'NEXUS_TOTP_KEY': Fernet.generate_key().decode(),
     })
     return env
 
@@ -249,7 +272,10 @@ def test_production_requires_shared_rate_limit_storage(tmp_path):
     assert 'RATELIMIT_STORAGE_URI' in per_worker.stderr
 
     # Positive control: a Redis URI is accepted (nothing is dialed at import).
-    _pw = 'MxdbF1y8VuFuPmEQyBh_3h2grHT6xQXTYYs6c4SsgRs'
+    # Generated per run: a high-entropy URL-safe value that satisfies the
+    # production password policy without a literal that looks like a leaked
+    # credential to secret scanners.
+    _pw = secrets.token_urlsafe(32)
     shared = _import_app_main(
         tmp_path, 'limiter-redis',
         {'NEXUS_ENV': 'production',
@@ -259,6 +285,25 @@ def test_production_requires_shared_rate_limit_storage(tmp_path):
          'REDIS_PASSWORD': _pw,
          'RATELIMIT_STORAGE_URI': 'redis://:%s@127.0.0.1:1/0' % _pw})
     assert shared.returncode == 0, shared.stderr
+
+
+def test_production_refuses_non_redis_session_store(tmp_path):
+    """Startup fail-closed: the remote-session slot store must be Redis.
+
+    The failure message names only the scheme: a limiter URI may carry a
+    password, so the URI itself must never reach the log or the traceback.
+    """
+    marker = 'S' * 32
+    secret_uri = 'memcached://cache:%s@cache:11211/0' % marker
+    refused = _import_app_main(
+        tmp_path, 'session-store-memcached',
+        {'NEXUS_ENV': 'production', 'RATELIMIT_STORAGE_URI': secret_uri})
+    assert refused.returncode != 0, refused.stdout
+    assert 'session store' in refused.stderr
+    assert 'memcached' in refused.stderr
+    assert 'memcached://' not in refused.stderr
+    assert secret_uri not in refused.stderr
+    assert marker not in refused.stderr
 
 
 def test_production_forces_secure_cookies(tmp_path):
@@ -271,7 +316,10 @@ def test_production_forces_secure_cookies(tmp_path):
     assert refused.returncode != 0
     assert 'NEXUS_SECURE_COOKIES' in refused.stderr
 
-    _pw = 'MxdbF1y8VuFuPmEQyBh_3h2grHT6xQXTYYs6c4SsgRs'
+    # Generated per run: a high-entropy URL-safe value that satisfies the
+    # production password policy without a literal that looks like a leaked
+    # credential to secret scanners.
+    _pw = secrets.token_urlsafe(32)
     forced = _import_app_main(
         tmp_path, 'secure-cookies-default',
         {'NEXUS_ENV': 'production',

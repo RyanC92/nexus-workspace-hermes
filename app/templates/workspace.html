@@ -52,6 +52,27 @@
       <div class="banner result" id="launchResult" role="status" hidden></div>
       <div class="banner error" id="errorBanner" role="alert" hidden></div>
 
+      {% if native_remote_enabled and native_remote_protocol == 'rdp' %}
+      <section class="panel" id="nativeRdp" aria-labelledby="nativeRdpTitle">
+        <h3 id="nativeRdpTitle">Native RDP viewer</h3>
+        <p class="muted small">The IronRDP canvas is enabled for devices this account may read.</p>
+        <div id="nativeRdpMount" class="native-rdp-mount" data-ironrdp-device-id="{{ native_remote_device_id }}" data-ironrdp-pin="{{ ironrdp_pin }}"></div>
+        <p class="note">Open this workspace with ?device=&lt;id&gt; to mount the viewer; the gateway still enforces group access.</p>
+      </section>
+      <script src="{{ url_for('static', filename='js/remote/remote-viewer-core.js') }}" defer></script>
+      <script src="{{ url_for('static', filename='js/remote/ironrdp-viewer.js') }}" defer></script>
+      {% endif %}
+      {% if native_remote_enabled and native_remote_protocol == 'vnc' %}
+      <section class="panel" id="nativeVnc" aria-labelledby="nativeVncTitle">
+        <h3 id="nativeVncTitle">Native VNC viewer</h3>
+        <p class="muted small">The noVNC canvas is enabled for devices this account may read.</p>
+        <div id="nativeVncMount" class="native-vnc-mount" data-novnc-device-id="{{ native_remote_device_id }}" data-novnc-socket-url="{{ novnc_socket_url }}" data-novnc-pin="{{ novnc_pin }}"></div>
+        <p class="note">Open this workspace with ?device=&lt;id&gt; to mount the viewer; the gateway still enforces group access.</p>
+      </section>
+      <script src="{{ url_for('static', filename='js/remote/remote-viewer-core.js') }}" defer></script>
+      <script src="{{ url_for('static', filename='js/remote/novnc-viewer.js') }}" defer></script>
+      {% endif %}
+
       <section id="view-overview" class="view active" aria-labelledby="overviewTitle">
         <div class="hero">
           <h1 id="overviewTitle">Your infrastructure, <span class="gradient">in focus.</span></h1>

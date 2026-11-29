@@ -19,6 +19,18 @@ jobs:
     name: Lint, tests, dependency audit
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    services:
+      # The suite's real-Redis Lua tests (tests/test_session_slot_lua.py) are
+      # opt-in through NEXUS_TEST_REDIS_URL and skip without a server.
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -58,6 +70,9 @@ jobs:
           NEXUS_TOTP_KEY: dhF4s-708CUD3US2Hs8aN2VSJzDkRJQOF6Epx9GLkNc=
           NEXUS_SECURE_COOKIES: "0"
           DATABASE_URL: sqlite:////tmp/nexus-ci.sqlite
+          # Disposable service container on the job's loopback; the real-Redis
+          # session-slot Lua tests skip when this is unset.
+          NEXUS_TEST_REDIS_URL: redis://127.0.0.1:6379/15
         run: python -m pytest -q
 
       - name: Dependency audit (pip-audit)
@@ -328,11 +343,11 @@ jobs:
           docker run --rm -v /tmp/nexus-ci-db:/data \
             -e DATABASE_URL=sqlite:////data/nexus.sqlite \
             nexus:ci flask db current | tee /tmp/nexus-ci-db/current.txt
-          grep -q '0002_lifecycle (head)' /tmp/nexus-ci-db/current.txt
+          grep -q '0003 (head)' /tmp/nexus-ci-db/current.txt
           docker run --rm -v /tmp/nexus-ci-db:/data \
             -e DATABASE_URL=sqlite:////data/nexus.sqlite \
             nexus:ci python -c "import sqlite3; print(sqlite3.connect('/data/nexus.sqlite').execute('select version_num from alembic_version').fetchone()[0])" \
-            | grep -qx 0002_lifecycle
+            | grep -qx 0003
       - name: Container runs as non-root
         run: |
           test "$(docker run --rm -e DATABASE_URL=sqlite:////tmp/nexus-id-check.sqlite nexus:ci id -u)" = "10001"

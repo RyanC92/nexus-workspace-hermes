@@ -111,7 +111,9 @@ def test_csp_is_strict(client):
 
 def test_templates_have_no_inline_code():
     templates = list((ROOT / 'app' / 'templates').glob('*.html'))
-    assert len(templates) == 3
+    assert {t.name for t in templates} == {
+        'auth.html', 'recovery_codes.html', 'workspace.html',
+        'admin_settings.html'}
     for template in templates:
         text = template.read_text()
         lowered = text.lower()
@@ -121,7 +123,9 @@ def test_templates_have_no_inline_code():
         assert re.search(r'\son[a-z]+\s*=', text, re.I) is None, template
 
     css_dir = ROOT / 'app' / 'static' / 'css'
-    assert {p.name for p in css_dir.glob('*.css')} >= {'auth.css', 'recovery_codes.css', 'workspace.css'}
+    assert {p.name for p in css_dir.glob('*.css')} >= {
+        'auth.css', 'recovery_codes.css', 'workspace.css',
+        'admin_settings.css'}
     workspace_js = (ROOT / 'app' / 'static' / 'js' / 'workspace.js').read_text()
     assert 'style=' not in workspace_js
 

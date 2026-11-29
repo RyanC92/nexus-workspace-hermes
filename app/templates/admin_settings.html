@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<title>NEXUS | Admin settings</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/admin_settings.css') }}">
+</head>
+<body>
+<main class="card">
+<h1>Remote session cap</h1>
+<p class="muted">Maximum number of concurrent native remote sessions one user may hold.</p>
+<form id="capForm" novalidate>
+<label class="field-label" for="capValue">Concurrent sessions per user</label>
+<input id="capValue" name="value" type="number" inputmode="numeric" min="{{ min_value }}" max="{{ max_value }}" step="1" value="{{ value }}" required>
+<div class="actions"><button type="submit" class="primary" id="capSave">Save</button></div>
+<p id="capStatus" class="status" role="status" aria-live="polite"></p>
+<p class="note">Current cap: <strong id="capCurrent">{{ value }}</strong>. Allowed range: {{ min_value }}&ndash;{{ max_value }}.</p>
+</form>
+</main>
+<script src="{{ url_for('static', filename='js/admin-settings.js') }}" defer></script>
+</body>
+</html>

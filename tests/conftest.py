@@ -71,6 +71,24 @@ def _reset_rate_limit_counters():
     limiter.reset()
 
 
+@pytest.fixture(autouse=True)
+def _session_slot_store(monkeypatch):
+    """Give every test a fresh shared session-slot store double.
+
+    The suite runs with RATELIMIT_STORAGE_URI=memory://, which the gateway
+    deliberately refuses (a single-process counter cannot enforce a per-user
+    cap across workers). The double keeps the real INCR/DECR gate testable
+    without a Redis server; tests that need a different store patch over it.
+    """
+    from remote_support import FakeRedis
+
+    import app.remote_gateway as gateway
+
+    store = FakeRedis()
+    monkeypatch.setattr(gateway, '_session_store', lambda: store)
+    return store
+
+
 @pytest.fixture()
 def app():
     """Import the app with the disposable database and apply the migrations."""
@@ -91,3 +109,60 @@ def app():
 @pytest.fixture()
 def client(app):
     return app.test_client()
+
+
+#: The exact strict-CSP header every deployment surface emits while the native
+#: remote viewer is off (the default). No wasm compilation token is granted.
+EXPECTED_CSP_DISABLED = (
+    "default-src 'self'; script-src 'self'; "
+    "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+    "base-uri 'none'; object-src 'none'; frame-ancestors 'none'; "
+    "form-action 'self'")
+
+#: The same header with the 'wasm-unsafe-eval' token the pinned IronRDP module
+#: needs, granted only when NEXUS_NATIVE_REMOTE_ENABLED opts in.
+EXPECTED_CSP_ENABLED = (
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
+    "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+    "base-uri 'none'; object-src 'none'; frame-ancestors 'none'; "
+    "form-action 'self'")
+
+
+@pytest.fixture()
+def expected_csp_disabled():
+    """The strict header for the flag-off (default) deployment shape."""
+    return EXPECTED_CSP_DISABLED
+
+
+@pytest.fixture()
+def expected_csp_enabled():
+    """The header that grants the wasm token once the flag is on."""
+    return EXPECTED_CSP_ENABLED
+
+
+@pytest.fixture()
+def expected_csp():
+    """The full header for the current flag value, as one shared literal.
+
+    Viewer tests set NEXUS_NATIVE_REMOTE_ENABLED before issuing the request,
+    so the expectation follows the same helper the after_request hook uses
+    instead of pinning a single deployment shape.
+    """
+    from app.main import native_remote_enabled
+
+    return EXPECTED_CSP_ENABLED if native_remote_enabled() else EXPECTED_CSP_DISABLED
+
+
+@pytest.fixture()
+def strict_template():
+    """Assert the strict-CSP host-page invariants in exactly one place."""
+    import re
+
+    def assert_strict_template(page):
+        # Every script tag carries a src; no inline script survives.
+        assert not re.search(r'<script(?![^>]*\bsrc=)', page, re.I)
+        assert '<style' not in page.lower()
+        assert not re.search(r'\sstyle=', page, re.I)
+        assert not re.search(r'\son[a-z]+=', page, re.I)
+
+    return assert_strict_template

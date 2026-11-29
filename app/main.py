@@ -82,8 +82,20 @@ from app.totp_envelope import (
 )
 
 from app.netguard import validate_device_host
+from app.remote_gateway import (
+    DEFAULT_MAX_SESSIONS_PER_USER,
+    MAX_SESSION_CAP,
+    MIN_SESSION_CAP,
+    SESSION_CAP_SETTING_KEY,
+    invalidate_session_cap_cache,
+    register_remote_gateway,
+    validate_session_store_uri,
+)
 from app.secret_checks import validate_secrets
 from app.totp_crypto import InvalidToken, build_fernet, decrypt_secret, encrypt_secret
+# Importing the package registers the built-in RDP/VNC providers (the
+# registry is populated at import, never from a route).
+from app import providers  # noqa: F401
 
 PRODUCTION = os.environ.get('NEXUS_ENV') == 'production'
 
@@ -134,9 +146,10 @@ def resolve_ratelimit_storage_uri():
 
 if PRODUCTION:
     # Fail fast on a malformed egress allowlist, then on a per-worker
-    # memory:// limiter, before the secret/cookie policy checks.
+    # memory:// limiter, then on a non-Redis session-slot store, before the
+    # secret/cookie policy checks.
     validate_allowlist_config()
-    resolve_ratelimit_storage_uri()
+    validate_session_store_uri(resolve_ratelimit_storage_uri())
 if PRODUCTION and os.environ.get('NEXUS_SECURE_COOKIES') == '0':
     raise RuntimeError('NEXUS_SECURE_COOKIES=0 is refused in production')
 
@@ -158,11 +171,23 @@ app.config.update(
     SESSION_ABSOLUTE_TIMEOUT=_bounded_int_env('NEXUS_SESSION_ABSOLUTE_TIMEOUT', 43200, 1),
     WTF_CSRF_TIME_LIMIT=3600,
     RATELIMIT_HEADERS_ENABLED=True,
+    # Flask-Sock bounds for GET /ws/remote/<protocol>/<device_id>: a single
+    # inbound message is capped at 1 MiB (frames are far smaller), a protocol
+    # ping every 25s detects dead peers and idle NAT mappings, and 64 KiB is
+    # the read chunk.
+    SOCK_SERVER_OPTIONS={
+        'max_message_size': 1024 * 1024,
+        'ping_interval': 25,
+        'receive_bytes': 65536,
+    },
 )
 db = SQLAlchemy(app)
 migrate = Migrate(app, db)
 csrf = CSRFProtect(app)
 limiter = Limiter(get_remote_address, app=app, default_limits=['120 per minute'], storage_uri=resolve_ratelimit_storage_uri())
+# Authenticated WebSocket gateway for native RDP/VNC. Registered after the
+# limiter and the global CSRFProtect exist; the GET-only route relies on both.
+register_remote_gateway(app, limiter, csrf)
 
 
 def rate_limit_storage_uri():
@@ -417,6 +442,19 @@ class GroupDevice(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     group_id = db.Column(db.Integer, db.ForeignKey('group.id'), nullable=False, index=True)
     device_id = db.Column(db.Integer, db.ForeignKey('device.id'), nullable=False, index=True)
+
+
+class AppSetting(db.Model):
+    """One-row-per-key application setting (migration 0003).
+
+    Reads of the native-remote session cap go through
+    app.remote_gateway.max_sessions_per_user(), which falls back to the
+    built-in default when the row is absent or unusable.
+    """
+    key = db.Column(db.Text, primary_key=True)
+    value = db.Column(db.Text, nullable=False)
+    updated_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    updated_by = db.Column(db.Integer, nullable=True)
 
 
 ServerSession = define_server_session(db)
@@ -1222,7 +1260,17 @@ def headers(response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'no-referrer'
     response.headers['X-Frame-Options'] = 'DENY'
-    response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"
+    # 'wasm-unsafe-eval' compiles the pinned IronRDP module; it is not
+    # 'unsafe-eval' and does not allow inline script or a CDN. It is added
+    # only while the native viewer is enabled, so the default deployment keeps
+    # the stricter script-src 'self'.
+    script_src = "'self'"
+    if native_remote_enabled():
+        script_src += " 'wasm-unsafe-eval'"
+    response.headers['Content-Security-Policy'] = (
+        f"default-src 'self'; script-src {script_src}; style-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+        "object-src 'none'; frame-ancestors 'none'; form-action 'self'")
     response.headers['Cache-Control'] = 'no-store'
     if request.is_secure:
         # ProxyFix's x_proto makes this follow X-Forwarded-Proto from the
@@ -1410,10 +1458,70 @@ def logout():
     return redirect(url_for('login'))
 
 
+# Native viewer gate. Off by default: the IronRDP/noVNC bundles are pinned
+# but not vendored, so the mount stays unreachable until an operator opts in.
+NATIVE_REMOTE_FLAG_ENV = 'NEXUS_NATIVE_REMOTE_ENABLED'
+NATIVE_REMOTE_TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
+IRONRDP_PIN = 'ironrdp-v0.17.0'
+IRONRDP_PKG_URL = '/static/js/remote/ironrdp-pkg/'
+IRONRDP_STUB_ASSETS = ('manifest.json', 'ironrdp-stub.js', 'ironrdp-stub.wasm')
+NOVNC_PIN = 'v1.7.0'
+
+
+def native_remote_enabled():
+    """Whether the native viewer mount is enabled for this request."""
+    return (os.environ.get(NATIVE_REMOTE_FLAG_ENV, '').strip().lower()
+            in NATIVE_REMOTE_TRUTHY)
+
+
+@app.get(IRONRDP_PKG_URL)
+@limiter.exempt
+def ironrdp_bundle_manifest():
+    """Same-origin manifest for the pinned (stubbed) IronRDP bundle.
+
+    A directory URL has no index in Flask's static route, so this names the
+    pinned build and its assets. The global CSP still applies to the response.
+    """
+    base = IRONRDP_PKG_URL + IRONRDP_PIN + '/'
+    return {
+        'pin': IRONRDP_PIN,
+        'status': 'stub',
+        'base': base,
+        'assets': {name: base + name for name in IRONRDP_STUB_ASSETS},
+    }
+
+
+def _workspace_device_id():
+    """The ?device=<id> argument, or None when absent/malformed.
+
+    Only a numeric id is read. The socket URL is built server-side, so a
+    caller-supplied URL can never become the gateway endpoint.
+    """
+    raw = (request.args.get('device') or '').strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return None
+
+
 @app.get('/')
 @require_auth
 def workspace():
-    return render_template('workspace.html', signed_in_email=current_user().email)
+    device_id = _workspace_device_id()
+    device = db.session.get(Device, device_id) if device_id else None
+    # Mount only the viewer the saved device actually needs, and only when the
+    # caller may read that device; the gateway re-checks on the handshake.
+    protocol = None
+    if device is not None and can_access_device(current_user(), device, 'read'):
+        protocol = _normalize_protocol(device.protocol)
+    return render_template(
+        'workspace.html', signed_in_email=current_user().email,
+        native_remote_enabled=native_remote_enabled(),
+        native_remote_protocol=protocol,
+        native_remote_device_id=device_id or '',
+        ironrdp_pin=IRONRDP_PIN,
+        novnc_pin=NOVNC_PIN,
+        novnc_socket_url=(f'/ws/remote/vnc/{device_id}'
+                          if device_id and protocol == 'vnc' else ''))
 
 
 # --- account lifecycle ------------------------------------------------------------
@@ -2443,6 +2551,90 @@ def admin_reset_password(user_id):
     return jsonify({'status': 'ok', 'temporary_password': temporary_password})
 
 
+def _remote_session_cap_error():
+    return _api_error('value must be an integer between %d and %d'
+                      % (MIN_SESSION_CAP, MAX_SESSION_CAP))
+
+
+@app.get('/admin/settings')
+@require_permission('admin:users')
+def admin_settings():
+    """HTML admin settings page; its form calls the JSON cap endpoint below.
+
+    The page renders the effective cap so the form is correct before scripts
+    run; the JS then refreshes it from /admin/settings/remote-session-cap and
+    submits changes back to the same JSON route. Style and script live in
+    app/static so the CSP can stay at 'self'.
+    """
+    from app.remote_gateway import max_sessions_per_user
+    return render_template(
+        'admin_settings.html',
+        value=max_sessions_per_user(),
+        min_value=MIN_SESSION_CAP,
+        max_value=MAX_SESSION_CAP,
+        signed_in_email=current_user().email,
+    )
+
+
+@app.get('/admin/settings/remote-session-cap')
+@require_permission('admin:users')
+def admin_get_remote_session_cap():
+    from app.remote_gateway import max_sessions_per_user
+    return jsonify({
+        'key': SESSION_CAP_SETTING_KEY,
+        'value': max_sessions_per_user(),
+        'min': MIN_SESSION_CAP,
+        'max': MAX_SESSION_CAP,
+        'default': DEFAULT_MAX_SESSIONS_PER_USER,
+    })
+
+
+@app.post('/admin/settings/remote-session-cap')
+@require_permission('admin:users')
+def admin_set_remote_session_cap():
+    """Set the global native-remote concurrent-session cap (1..10).
+
+    JSON admin API consumed by the HTML page at GET /admin/settings as well
+    as by API clients. The value is stored in app_setting and read by
+    app.remote_gateway.max_sessions_per_user(), the single read path.
+    """
+    actor = current_user()
+    raw = _json_body().get('value')
+    if isinstance(raw, bool):
+        return _remote_session_cap_error()
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return _remote_session_cap_error()
+    if not MIN_SESSION_CAP <= value <= MAX_SESSION_CAP:
+        return _remote_session_cap_error()
+
+    from app.remote_gateway import max_sessions_per_user
+    # Force a fresh read so the audited old value is the effective cap, not a
+    # stale cache entry (this also repopulates the cache with the old value).
+    invalidate_session_cap_cache()
+    old_value = max_sessions_per_user()
+
+    row = db.session.get(AppSetting, SESSION_CAP_SETTING_KEY)
+    if row is None:
+        db.session.add(AppSetting(key=SESSION_CAP_SETTING_KEY,
+                                  value=str(value),
+                                  updated_at=_utcnow(),
+                                  updated_by=actor.id))
+    else:
+        row.value = str(value)
+        row.updated_at = _utcnow()
+        row.updated_by = actor.id
+    db.session.commit()
+    # This worker honours the new cap on the next admission; other workers
+    # converge when their short cache expires.
+    invalidate_session_cap_cache()
+    log('remote_session_cap_update', actor.id,
+        meta={'old': old_value, 'new': value})
+    return jsonify({'status': 'ok', 'key': SESSION_CAP_SETTING_KEY,
+                    'value': value, 'old': old_value})
+
+
 @app.get('/admin/audit')
 @require_permission('audit:read')
 def admin_audit():
@@ -3029,4 +3221,3 @@ def api_rotate_credentials():
     db.session.commit()
     log('credential_rotated', user.id, correlation_id)
     return {'ok': True, 'rotated': True, 'correlation_id': correlation_id}
-

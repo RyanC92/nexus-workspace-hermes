@@ -33,10 +33,10 @@ os.environ.pop('OIDC_ISSUER', None)
 from app.main import db as app_db  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-HEAD_REVISION = '0002_lifecycle'
+HEAD_REVISION = '0003'
 APP_TABLES = {
     'user', 'audit', 'recovery_code', 'device', 'group',
-    'group_member', 'group_device', 'sessions',
+    'group_member', 'group_device', 'sessions', 'app_setting',
 }
 # Set to a disposable PostgreSQL database to also run the migration parity
 # test (the full-suite parity URL is not reused: this test drops the schema).
@@ -196,7 +196,37 @@ def test_upgrade_is_idempotent(tmp_path):
     _assert_schema_parity(database_url)
 
 
-def test_legacy_create_all_database_is_adopted(tmp_path):
+def test_app_setting_migration_roundtrip(tmp_path):
+    """0003 creates app_setting; downgrading to 0002 removes it again."""
+    database_url = _sqlite_url(tmp_path, 'app-setting')
+    assert _flask(database_url, 'db', 'upgrade', 'head').returncode == 0
+
+    engine = create_engine(database_url)
+    inspector = inspect(engine)
+    assert 'app_setting' in inspector.get_table_names()
+    columns = {column['name']: column
+               for column in inspector.get_columns('app_setting')}
+    assert set(columns) == {'key', 'value', 'updated_at', 'updated_by'}
+    assert columns['value']['nullable'] is False
+    assert columns['updated_at']['nullable'] is True
+    assert columns['updated_by']['nullable'] is True
+    primary_key = inspector.get_pk_constraint('app_setting')
+    assert primary_key['constrained_columns'] == ['key']
+    engine.dispose()
+
+    downgraded = _flask(database_url, 'db', 'downgrade', '0002_lifecycle')
+    assert downgraded.returncode == 0, downgraded.stderr
+    engine = create_engine(database_url)
+    remaining = set(inspect(engine).get_table_names())
+    engine.dispose()
+    assert 'app_setting' not in remaining
+    with sqlite3.connect(tmp_path / 'app-setting.sqlite') as connection:
+        assert connection.execute(
+            'SELECT version_num FROM alembic_version').fetchall() == [
+                ('0002_lifecycle',)]
+
+    assert _flask(database_url, 'db', 'upgrade', 'head').returncode == 0
+
     """A pre-Alembic database gets the Task 2/3/5 columns and the audit fixes."""
     db_path = tmp_path / 'legacy.sqlite'
     with sqlite3.connect(db_path) as connection:
