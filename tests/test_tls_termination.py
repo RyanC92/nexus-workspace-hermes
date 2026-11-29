@@ -25,10 +25,12 @@ from urllib.parse import urlparse
 
 # Configure the app before importing it, mirroring the other test modules.
 _TEST_DIR = tempfile.mkdtemp(prefix='nexus-tls-tests-')
-# Never trust an ambient DATABASE_URL: importing app.main runs create_all() and
-# the fixtures run drop_all(), so a shell pointing at a real deployment would be
-# destructive. Use the isolated tmp SQLite DB unless NEXUS_TEST_DATABASE_URL
-# explicitly opts in, and only for SQLite or a loopback *_test/*_parity database.
+# Never trust an ambient DATABASE_URL: app.main binds its engine from the
+# environment at import time, and the fixtures run db.drop_all(), so a shell
+# pointing at a real deployment would be destructive. The import itself creates
+# no tables - Alembic owns the schema. Use the isolated tmp SQLite DB unless
+# NEXUS_TEST_DATABASE_URL explicitly opts in, and only for SQLite or a loopback
+# *_test/*_parity database.
 _TEST_DATABASE_URL = os.environ.get('NEXUS_TEST_DATABASE_URL', '').strip()
 if _TEST_DATABASE_URL:
     _parsed = urlparse(_TEST_DATABASE_URL)

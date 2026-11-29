@@ -1,5 +1,38 @@
 # Release notes and deployment gates
 
+## 2026-11-28 — TLS lockdown slice: Caddy edge on ports 80/443
+
+**Status: deployment change; no schema revision.** Compose now includes a
+Caddy `tls-proxy` that terminates HTTPS on host loopback ports 80 and 443 and
+forwards to `nexus:8080`. NEXUS itself stays on `127.0.0.1:8080`. The
+supported production certificate topology and the `DOMAIN`-flip warning are in
+`README.md`.
+
+### Required before upgrading
+
+- [ ] **Free host ports 80 and 443.** `docker compose up` fails on a port
+      conflict if a host web server, tunnel or another compose project already
+      binds them. Move or stop that listener first.
+- [ ] **Keep the loopback bindings.** A host forwarder/DNAT or L4 tunnel must
+      reach `127.0.0.1:80`/`443`; do not rebind the compose ports to `0.0.0.0`.
+- [ ] **Set `DOMAIN`/`TLS_EMAIL` only after DNS and the forwarder work.**
+      ACME failure leaves the `:2019` healthcheck green (5 failed validations
+      per hostname per hour), so verify with an external
+      `curl -I https://$DOMAIN/`.
+- [ ] **Preserve the new volumes.** First start creates `caddy_data`
+      (certificates and ACME account) and `caddy_config` (autosaved config).
+      Losing `caddy_data` forces re-issuance, subject to ACME limits.
+
+### Behaviour changes
+
+- NEXUS behind the proxy now receives `X-Forwarded-Proto: https` and emits
+  HSTS; production pins `PREFERRED_URL_SCHEME=https`. Session cookies remain
+  `SameSite=Lax` for the OIDC round-trip.
+- The edge does not compress responses (BREACH). The local CA is untrusted, so
+  local smoke uses `curl -k`: `https://localhost/healthz` returns 200 and
+  `https://localhost/` returns 302 to `/login`, both with HSTS.
+
+
 ## 2026-11-28 - Native RDP/VNC providers: hard release gate and migration gate
 
 **Status: hard release gate for the flag-gated native viewers. No schema

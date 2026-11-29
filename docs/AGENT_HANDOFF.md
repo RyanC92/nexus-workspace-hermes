@@ -142,8 +142,9 @@ starting point and are **obsolete**. Current state (verified 2026-11-27):
 - LANDED: Caddy terminates TLS in the `tls-proxy` compose service. It joins
   `frontend` only, publishes `127.0.0.1:80` and `127.0.0.1:443`, forwards to
   `nexus:8080`, and pins `X-Forwarded-Proto: https`. Response compression is
-  deliberately absent at the edge (BREACH precondition). Certificates persist
-  in the `caddy_data` volume.
+  deliberately absent at the edge (BREACH precondition). Certificate/ACME
+  state persists in `caddy_data`; Caddy's autosaved config lives in
+  `caddy_config`.
 - LANDED: the app keeps one trusted proxy hop (`ProxyFix` `x_for`/`x_proto`),
   forces `Secure` cookies in production, emits
   `Strict-Transport-Security: max-age=31536000; includeSubDomains` on secure
@@ -151,9 +152,11 @@ starting point and are **obsolete**. Current state (verified 2026-11-27):
   URLs built with no request to borrow a scheme from. `SameSite=Lax` is kept
   deliberately: `Strict` breaks the OIDC login round-trip.
 - NEXUS itself is still published only on `127.0.0.1:8080` (no `0.0.0.0`
-  bind), so the loopback edge cannot be bypassed by address. Local smoke:
-  `curl -kI https://localhost/` returns 200 with HSTS (`-k` because the local
-  CA is untrusted).
+  bind), so a remote client cannot bypass the edge; the host can still reach
+  the loopback port for debugging. Local smoke (`-k` because the local CA is
+  untrusted): `curl -kI https://localhost/healthz` returns 200 with HSTS, and
+  `curl -kI https://localhost/` returns 302 to `/login` with HSTS on the
+  redirect (`/` is `@require_auth`).
 - Production topology is the host port-forward/NAT case documented in
   `README.md` and `docs/threat-model.md`: forward public TCP 80/443 to host
   loopback 80/443, set `DOMAIN`/`TLS_EMAIL`, and let Caddy issue/renew via

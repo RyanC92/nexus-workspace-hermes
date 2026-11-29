@@ -312,8 +312,9 @@ a size cap or external retention.
   `DOMAIN` before DNS and the forwarder work can fail ACME (5 failed
   validations per hostname per hour) while the container reports healthy. The
   edge does not compress (BREACH), and `SameSite=Lax` is kept for OIDC login.
-  Certificate state lives in the `caddy_data` volume; losing it re-issues on
-  the next start, subject to the same ACME limits.
+  Certificate/ACME state lives in `caddy_data` (autosaved config in
+  `caddy_config`); losing it re-issues on the next start, subject to the same
+  ACME limits.
 - The host, Docker daemon and PostgreSQL superuser are trusted. Host root can
   read every secret and modify every container.
 - No device connector, credential vault, native RDP/WebSocket tunnel, SCIM,
