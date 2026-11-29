@@ -116,3 +116,16 @@ starting point and are **obsolete**. Current state (verified 2026-11-27):
 - PAUSED: TLS lockdown slice (Caddy + `NEXUS_SECURE_COOKIES=1` + ProxyFix, Tailscale-only). Design scoped, worktree `feat/tls-lockdown` created, no code merged. Resume in a new session.
 - NEXT PIVOT: native RDP — fork Guacamole and integrate as embedded UI sessions, not new-tab redirection. Open question carried over: fork-for-custom-client vs upstream-API-first (server-minted tunnel tokens via NEXUS-proxied WebSocket). Decide before designing.
 - Live state at pause: NEXUS on 127.0.0.1:8080 + 100.99.117.2:8080 (tight bind, no 0.0.0.0), Guacamole on 127.0.0.1:8081, 26 inventory tests green.
+
+## Native remote viewers and upstream maintenance (approved direction; implementation pending)
+
+Read `docs/NATIVE_VIEWERS_UPSTREAM.md` before changing RDP/VNC architecture.
+
+- **IronRDP + WASM** is the intended native in-page RDP viewer: https://github.com/Devolutions/IronRDP
+- **noVNC** is the intended native in-page VNC viewer: https://github.com/novnc/noVNC
+- Both must be modular protocol providers inside the NEXUS workspace, with NEXUS retaining authentication, MFA, authorization, target validation, session lifecycle, and audit authority.
+- Verify current upstream packages, APIs, licensing, browser support, maintenance state, and transport requirements before implementation; do not assume a package/API is stable or feature-complete.
+- Preserve the existing Guacamole RDP/VNC launch gate and fallback until each native provider has passed security, protocol, browser, and operational acceptance tests. Do not confuse the current Guacamole redirect with a native embedded viewer.
+- Build the upstream lifecycle pipeline as part of the integration: pinned versions and immutable provenance, dependency inventory, daily release/advisory monitoring, automated update PRs, reproducible WASM/browser asset builds, security/license/SBOM checks, provider regression tests, staging validation, human approval, and rollback.
+- Do not auto-deploy upstream updates to production. Keep local patches isolated and documented; avoid long-lived forks unless technically necessary.
+- The detailed architecture, security invariants, update workflow, testing gates, phased plan, and definition of done are in `docs/NATIVE_VIEWERS_UPSTREAM.md`.
