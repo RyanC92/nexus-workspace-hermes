@@ -122,9 +122,10 @@ def test_templates_have_no_inline_script_or_style(client):
     assert '<style' not in page.lower()
     assert not re.search(r'\sstyle=', page, re.I)
     assert not re.search(r'\son[a-z]+=', page, re.I)
-    # The external bundles are referenced from the page.
-    assert '/static/app.css' in page
-    assert '/static/app.js' in page
+    # The external bundles the workspace actually loads are referenced from the
+    # page (the legacy app.css/app.js demo bundle is no longer shipped to it).
+    assert '/static/css/workspace.css' in page
+    assert '/static/js/workspace.js' in page
 
 
 def test_auth_page_uses_external_stylesheet(client):

@@ -86,6 +86,9 @@ jobs:
         env:
           NEXUS_SECRET_KEY: 3f514e024fe27fe95b40946e3cda470ba5f916eb35d87140658b10237a474fdf
           NEXUS_TOTP_KEY: Y806ml7BqEONb77pSeRDR2hLaToSHp8LnxI0AGD7itc=
+          # Envelope KEK is a required compose variable (P0 hardening); these
+          # are disposable CI fixtures, never production keys.
+          NEXUS_TOTP_KEK: Rd7nwBpLt8w9bclI3TpL8bfH6UHK89yYTAUAuL3y33s=
           POSTGRES_PASSWORD: MxdbF1y8VuFuPmEQyBh_3h2grHT6xQXTYYs6c4SsgRs
           REDIS_PASSWORD: 5DnsW6x2kt-mC7lpvYjLQNGxHtxwREWb9lHi4eaRuO0
         run: |
@@ -171,6 +174,9 @@ jobs:
       NEXUS_SECURE_COOKIES: "0"
       NEXUS_SECRET_KEY: 3f514e024fe27fe95b40946e3cda470ba5f916eb35d87140658b10237a474fdf
       NEXUS_TOTP_KEY: Y806ml7BqEONb77pSeRDR2hLaToSHp8LnxI0AGD7itc=
+      # Required by compose.yaml since the TOTP envelope work (P0). Disposable
+      # CI fixture, distinct from the legacy TOTP key, never production.
+      NEXUS_TOTP_KEK: Rd7nwBpLt8w9bclI3TpL8bfH6UHK89yYTAUAuL3y33s=
       POSTGRES_PASSWORD: MxdbF1y8VuFuPmEQyBh_3h2grHT6xQXTYYs6c4SsgRs
       REDIS_PASSWORD: 5DnsW6x2kt-mC7lpvYjLQNGxHtxwREWb9lHi4eaRuO0
       # Disposable smoke fixtures. Not production credentials.
