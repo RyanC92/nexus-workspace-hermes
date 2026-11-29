@@ -33,7 +33,9 @@ host, IdP, host operator, backup thief.
 Trust boundaries:
 
 1. **Browser ↔ TLS proxy ↔ NEXUS frontend network.** Untrusted input; TLS
-   terminated at the proxy; `NEXUS_TRUSTED_PROXY_HOPS` bounds ProxyFix.
+   terminated by the bundled Caddy `tls-proxy` on host loopback 80/443, which
+   joins only `frontend` and pins `X-Forwarded-Proto: https`;
+   `NEXUS_TRUSTED_PROXY_HOPS` bounds ProxyFix.
 2. **NEXUS ↔ backend network (PostgreSQL, Redis, backup).** `internal: true`,
    no published ports; only NEXUS and the backup runner may reach the data
    plane. NEXUS keeps outbound OIDC egress through the frontend bridge.
@@ -75,7 +77,10 @@ publicly on 8080/3389.
 **Residual.** A user with local browser access can read the gateway URL and
 mappings; a compromised Guacamole admin can reach every connection it manages;
 the gateway operator must enforce MFA/SSO and network restrictions. The RDP
-launch is not authorized through NEXUS RBAC (documented limitation).
+launch is not authorized through NEXUS RBAC (documented limitation). The
+gateway still speaks plain HTTP on loopback `127.0.0.1:8081` and is not behind
+the NEXUS TLS edge; put it behind its own authenticated HTTPS proxy before
+remote use.
 
 ### T2. Session hijacking and replay
 
@@ -85,6 +90,9 @@ cookie replayed after logout, or a disabled user continuing to browse.
 **Controls.**
 - Session cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` in production
   regardless of `NEXUS_SECURE_COOKIES`; HSTS is sent on secure responses.
+- `SameSite=Lax` is deliberate: `Strict` drops the cookie on the top-level
+  return from the OIDC provider and breaks login. CSRF tokens and origin
+  checks cover the cross-site mutation surface instead.
 - The cookie carries only an opaque `sid`; the server-side `sessions` row is
   authoritative. Login rotates the session (`session.clear()` + new sid), so a
   pre-login cookie is useless.
@@ -92,6 +100,10 @@ cookie replayed after logout, or a disabled user continuing to browse.
   rows; a replayed cookie fails `lookup_session`. Expiry is one hour.
 - CSRF: Flask-WTF protects every mutating route (including body-less DELETEs);
   the workspace bundle attaches `X-CSRFToken` to all non-GET calls.
+- The TLS edge does not compress responses (no `encode` directive). CSRF
+  tokens share responses with reflected login/flash input, and
+  `Cache-Control: no-store` does not opt out of compression, so compressing at
+  the edge would create the BREACH precondition.
 - Forced TOTP enrollment: a signed-in user without an authenticator is routed to
   `/mfa` and cannot reach authenticated routes.
 - `NEXUS_SECRET_KEY` rotation invalidates every signed cookie; audit events
@@ -145,6 +157,14 @@ pivots to the other services, the host, or the internet.
   with a read-only root filesystem, tmpfs `/tmp`, `cap_drop: ALL` and
   `no-new-privileges`. Gunicorn binds inside the container; no shell tooling is
   added beyond `wget` for the health probe.
+- The edge is a separate Caddy container: read-only rootfs,
+  `no-new-privileges`, `cap_drop: ALL` with only `NET_BIND_SERVICE`, and
+  `frontend` as its only network, so a compromised edge cannot reach the data
+  plane. It runs as root because the upstream image expects root-owned
+  `/data`/`/config`; the capability drop and read-only rootfs are the
+  compensation. The `Caddyfile` must be mode 0644 (container root has no
+  `DAC_OVERRIDE`), and the admin API is bound to container loopback `:2019`
+  with no published port.
 - The backup runner drops from root to PostgreSQL's uid 70 after fixing volume
   ownership, keeps only `CHOWN`/`SETUID`/`SETGID` (the capabilities the chown
   and the privilege drop need), and shares only the backend network.
@@ -277,9 +297,23 @@ a size cap or external retention.
 
 ## 4. Out of scope / assumptions
 
-- TLS termination, certificate management and the reverse proxy are the host's
-  responsibility; NEXUS assumes it overwrites `X-Forwarded-For/Proto` and that
-  `NEXUS_TRUSTED_PROXY_HOPS` matches the real chain.
+- Termination is shipped as the bundled Caddy `tls-proxy`; the host
+  forwarder, DNS and public reachability remain outside the application's
+  responsibility. The supported production topology keeps the compose ports on
+  host loopback and forwards public TCP 80/443 to them (DNAT, HAProxy, or a
+  raw-TCP tunnel); `DOMAIN`/`TLS_EMAIL` drive automatic Let's Encrypt
+  issuance and renewal. Not supported without a separate change: binding Caddy
+  to `0.0.0.0`, running it on 443 beneath a TLS-terminating tunnel, or DNS-01
+  (needs a custom Caddy build with a provider module).
+- **Residual at the TLS edge.** Caddy runs as root inside its container
+  (upstream image, root-owned state volumes), compensated by `cap_drop: ALL`
+  with only `NET_BIND_SERVICE`, `no-new-privileges` and a read-only rootfs. Its
+  `:2019` healthcheck proves only that the config parsed, so flipping
+  `DOMAIN` before DNS and the forwarder work can fail ACME (5 failed
+  validations per hostname per hour) while the container reports healthy. The
+  edge does not compress (BREACH), and `SameSite=Lax` is kept for OIDC login.
+  Certificate state lives in the `caddy_data` volume; losing it re-issues on
+  the next start, subject to the same ACME limits.
 - The host, Docker daemon and PostgreSQL superuser are trusted. Host root can
   read every secret and modify every container.
 - No device connector, credential vault, native RDP/WebSocket tunnel, SCIM,
@@ -291,6 +325,7 @@ a size cap or external retention.
 
 | Control | Evidence |
 | --- | --- |
+| TLS edge / proxy contract | `tests/test_tls_termination.py`, `tests/test_abuse.py` |
 | Session revocation/replay | `tests/test_sessions.py`, `tests/test_lifecycle.py` |
 | TOTP envelope, recovery, rotation | `tests/test_totp_envelope.py`, `tests/test_lifecycle.py` |
 | SSRF/rebinding/allowlist | `tests/test_ssrf.py` (create time), `tests/test_abuse.py` (use time) |

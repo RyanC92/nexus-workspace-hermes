@@ -137,12 +137,32 @@ starting point and are **obsolete**. Current state (verified 2026-11-27):
 
 > Inspect the NEXUS Day 1 ZIP and README. Do not assume the demo workspace is connected to real infrastructure. First run the Docker stack locally, reproduce login + TOTP + logout, and report all failing tests and security gaps. Then implement P0 controls and persisted RBAC/device models before touching remote desktop integrations. Keep Moonlight and enterprise SSO expansion out of Day 1. Make each change testable and document all tradeoffs. Do not deploy to the internet or use production credentials.
 
-## Paused pivot (2026-11-27, main @ 005064c) — RESOLVED 2026-11-28
+## TLS lockdown slice (landed 2026-11-28, worktree `tls-lockdown`)
 
-The native RDP/VNC pivot below was resumed, completed and merged at `e239746`;
-this section is historical. TLS lockdown is still not merged.
-
-- PAUSED: TLS lockdown slice (Caddy + `NEXUS_SECURE_COOKIES=1` + ProxyFix, Tailscale-only). Design scoped, worktree `feat/tls-lockdown` created, no code merged. Resume in a new session.
+- LANDED: Caddy terminates TLS in the `tls-proxy` compose service. It joins
+  `frontend` only, publishes `127.0.0.1:80` and `127.0.0.1:443`, forwards to
+  `nexus:8080`, and pins `X-Forwarded-Proto: https`. Response compression is
+  deliberately absent at the edge (BREACH precondition). Certificates persist
+  in the `caddy_data` volume.
+- LANDED: the app keeps one trusted proxy hop (`ProxyFix` `x_for`/`x_proto`),
+  forces `Secure` cookies in production, emits
+  `Strict-Transport-Security: max-age=31536000; includeSubDomains` on secure
+  responses, and pins `PREFERRED_URL_SCHEME=https` in production for absolute
+  URLs built with no request to borrow a scheme from. `SameSite=Lax` is kept
+  deliberately: `Strict` breaks the OIDC login round-trip.
+- NEXUS itself is still published only on `127.0.0.1:8080` (no `0.0.0.0`
+  bind), so the loopback edge cannot be bypassed by address. Local smoke:
+  `curl -kI https://localhost/` returns 200 with HSTS (`-k` because the local
+  CA is untrusted).
+- Production topology is the host port-forward/NAT case documented in
+  `README.md` and `docs/threat-model.md`: forward public TCP 80/443 to host
+  loopback 80/443, set `DOMAIN`/`TLS_EMAIL`, and let Caddy issue/renew via
+  ACME. Do not flip `DOMAIN` before DNS and the forwarder resolve: ACME then
+  fails (5 failed validations per hostname per hour) while the `:2019`
+  healthcheck still reports `tls-proxy` healthy.
+- REMAINING: Guacamole on `127.0.0.1:8081` still speaks plain HTTP and is not
+  behind the NEXUS TLS edge. Put it behind its own authenticated HTTPS proxy
+  before any remote use.
 - NEXT PIVOT: native RDP — fork Guacamole and integrate as embedded UI sessions, not new-tab redirection. Open question carried over: fork-for-custom-client vs upstream-API-first (server-minted tunnel tokens via NEXUS-proxied WebSocket). Decide before designing.
 - Live state at pause: NEXUS on 127.0.0.1:8080 + 100.99.117.2:8080 (tight bind, no 0.0.0.0), Guacamole on 127.0.0.1:8081, 26 inventory tests green.
 
