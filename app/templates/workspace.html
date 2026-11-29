@@ -37,6 +37,9 @@
       <div class="account">
         <span class="avatar" aria-hidden="true">R</span>
         <span class="email">{{ signed_in_email|e }}</span>
+        {% if can_admin_users %}
+        <a class="btn adminlink" href="{{ url_for('admin_settings') }}">Admin settings</a>
+        {% endif %}
         <form method="post" action="{{ url_for('logout') }}" class="inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <button class="btn" type="submit">Sign out</button>

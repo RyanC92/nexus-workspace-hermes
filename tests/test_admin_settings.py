@@ -259,6 +259,39 @@ def test_admin_settings_page_has_no_inline_script_or_style(app, client):
     assert not re.search(r'\son[a-z]+=', page, re.I)
 
 
+# --- workspace navigation link -----------------------------------------
+
+WORKSPACE_URL = '/'
+ADMIN_LINK = 'href="/admin/settings"'
+
+
+def test_workspace_links_admin_settings_for_admin(app, client):
+    """A global admin reaches the page from the workspace header."""
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+
+    page = client.get(WORKSPACE_URL)
+    assert page.status_code == 200
+    html = page.data.decode()
+    assert ADMIN_LINK in html
+    assert 'Admin settings' in html
+    # The link is plain HTML with no inline script or style (strict CSP).
+    assert not re.search(r'<a[^>]*' + re.escape(ADMIN_LINK) + r'[^>]*\sstyle=', html, re.I)
+
+
+@pytest.mark.parametrize('role', ['operator', 'auditor'])
+def test_workspace_hides_admin_settings_for_non_admin(app, client, role):
+    """Operators and auditors never see the admin entry point."""
+    user_id, email, secret = make_user(app, role=role)
+    login(client, email, secret)
+
+    page = client.get(WORKSPACE_URL)
+    assert page.status_code == 200
+    html = page.data.decode()
+    assert ADMIN_LINK not in html
+    assert 'Admin settings' not in html
+
+
 def test_admin_settings_static_assets_are_served(client):
     js = client.get('/static/js/admin-settings.js')
     assert js.status_code == 200

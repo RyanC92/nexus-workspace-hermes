@@ -1513,8 +1513,12 @@ def workspace():
     protocol = None
     if device is not None and can_access_device(current_user(), device, 'read'):
         protocol = _normalize_protocol(device.protocol)
+    user = current_user()
     return render_template(
-        'workspace.html', signed_in_email=current_user().email,
+        'workspace.html', signed_in_email=user.email,
+        # Only global admins may open /admin/settings; the route re-checks with
+        # require_permission('admin:users'), so the link is a convenience only.
+        can_admin_users=has_permission(user, 'admin:users'),
         native_remote_enabled=native_remote_enabled(),
         native_remote_protocol=protocol,
         native_remote_device_id=device_id or '',

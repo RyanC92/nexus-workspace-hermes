@@ -208,6 +208,7 @@ h1 { font-size: clamp(27px, 3vw, 40px); margin: 0 0 6px; letter-spacing: -1px; }
 .btn.danger { border-color: #6b3a49; color: #ffd3dc; background: #2a1a22; }
 .btn.danger:hover { border-color: #ff7a93; }
 .inline { display: inline; margin: 0; }
+.adminlink { display: inline-block; text-decoration: none; }
 
 .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin: 0 0 18px; }
 .panel {
