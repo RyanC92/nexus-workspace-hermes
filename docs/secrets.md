@@ -266,3 +266,27 @@ If a secret is exposed:
    and `totp_decrypt_failed` events.
 5. Record the incident and the rotation timestamps; backups taken before the
    rotation may still contain the old secret.
+
+## IronRDP provisioner key pair (P2)
+
+The Devolutions Gateway validates RS256 tokens against a provisioner public key.
+Generate once and keep the private half only in the secrets directory:
+
+```bash
+openssl genrsa -out secrets/ironrdp_provisioner_private.pem 2048
+openssl rsa -in secrets/ironrdp_provisioner_private.pem -pubout -out /tmp/ironrdp_provisioner.pem
+base64 -w0 /tmp/ironrdp_provisioner.pem   # GATEWAY_PROVISIONER_PUBLIC_KEY_B64 in .env
+```
+
+The public key is not a secret; the private key is mounted into the app only.
+Set `NEXUS_IRONRDP_PROVISIONER_KEY_FILE` to the private key path. Losing the
+private key invalidates outstanding launch tokens but not the gateway
+configuration.
+
+### Gateway TLS for credential injection
+
+Credential injection requires the Gateway web listener to use TLS. Put the
+Base64-encoded certificate and private key in `.env` as
+`GATEWAY_TLS_CERTIFICATE_B64` and `GATEWAY_TLS_PRIVATE_KEY_B64`, then set
+`NEXUS_IRONRDP_PREFLIGHT_VERIFY=1` when the certificate is trusted by the app.
+Self-signed certificates work for lab tests with VERIFY=0.

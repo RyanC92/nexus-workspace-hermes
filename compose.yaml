@@ -187,6 +187,31 @@ services:
 # guacamole service to nexus_guac in guacamole/compose.yaml. Do not publish the
 # Guacamole port publicly. See docs/GUACAMOLE_NATIVE.md.
 
+  # Optional Devolutions Gateway for the IronRDP browser client (opt-in).
+  # Enable only when NEXUS_RDP_PROVIDER=ironrdp and the provisioner key pair
+  # is configured. Guacamole remains the default and is unaffected.
+  gateway:
+    image: devolutions/devolutions-gateway:2026.3.3
+    restart: unless-stopped
+    environment:
+      HOSTNAME: ${GATEWAY_HOSTNAME:-gateway}
+      WEB_SCHEME: https
+      EXTERNAL_WEB_SCHEME: https
+      PROVISIONER_PUBLIC_KEY_B64: ${GATEWAY_PROVISIONER_PUBLIC_KEY_B64:-}
+      TLS_CERTIFICATE_B64: ${GATEWAY_TLS_CERTIFICATE_B64:-}
+      TLS_PRIVATE_KEY_B64: ${GATEWAY_TLS_PRIVATE_KEY_B64:-}
+    ports:
+      - "127.0.0.1:7171:7171"
+    volumes:
+      - gateway_data:/tmp/devolutions-gateway
+    security_opt: ["no-new-privileges:true"]
+    networks: [frontend, rdp]
+    healthcheck:
+      test: ["CMD", "curl", "-fsk", "https://localhost:7171/jet/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
 networks:
   frontend:
     name: nexus_frontend
@@ -195,7 +220,12 @@ networks:
     name: nexus_backend
     driver: bridge
     internal: true
+  rdp:
+    name: nexus_rdp
+    driver: bridge
+    internal: true
 
 volumes:
   postgres_data:
   backups:
+  gateway_data:

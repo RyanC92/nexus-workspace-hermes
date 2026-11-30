@@ -315,6 +315,7 @@ def test_production_startup_guards_and_compose_backend():
     assert 'read_only: true' in compose
     assert 'cap_drop:' in compose
     assert 'no-new-privileges:true' in compose
-    # Only the nexus loopback port is published.
-    assert compose.count('ports:') == 1
+    # Both published ports are loopback-bound (nexus + optional gateway).
+    assert compose.count('ports:') == 2  # nexus + optional gateway (both loopback)
+    assert '127.0.0.1:7171:7171' in compose
     assert '127.0.0.1:8080:8080' in compose

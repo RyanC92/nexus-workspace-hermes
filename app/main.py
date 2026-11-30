@@ -181,6 +181,23 @@ app.config.update(
         'receive_bytes': 65536,
     },
 )
+# IronRDP / Devolutions Gateway (opt-in). Defaults keep Guacamole as the
+# default RDP provider; these keys are only consulted when the gateway path
+# is enabled.
+app.config.setdefault('NEXUS_RDP_PROVIDER',
+                      os.environ.get('NEXUS_RDP_PROVIDER', 'guacamole'))
+app.config.setdefault('NEXUS_IRONRDP_GATEWAY_ID',
+                      os.environ.get('NEXUS_IRONRDP_GATEWAY_ID', ''))
+app.config.setdefault('NEXUS_IRONRDP_PROXY_URL',
+                      os.environ.get('NEXUS_IRONRDP_PROXY_URL', ''))
+app.config.setdefault('NEXUS_IRONRDP_PROVISIONER_KEY_FILE',
+                      os.environ.get('NEXUS_IRONRDP_PROVISIONER_KEY_FILE', ''))
+app.config.setdefault('NEXUS_IRONRDP_TOKEN_TTL_SECONDS',
+                      int(os.environ.get('NEXUS_IRONRDP_TOKEN_TTL_SECONDS', '120')))
+app.config.setdefault('NEXUS_IRONRDP_PREFLIGHT_URL',
+                      os.environ.get('NEXUS_IRONRDP_PREFLIGHT_URL', ''))
+app.config.setdefault('NEXUS_IRONRDP_PREFLIGHT_VERIFY',
+                      os.environ.get('NEXUS_IRONRDP_PREFLIGHT_VERIFY', '1') not in ('0', 'false', 'no'))
 db = SQLAlchemy(app)
 migrate = Migrate(app, db)
 csrf = CSRFProtect(app)
@@ -1270,9 +1287,21 @@ def headers(response):
     script_src = "'self'"
     if native_remote_enabled():
         script_src += " 'wasm-unsafe-eval'"
+    # Devolutions Gateway (IronRDP option b) is reached directly by the
+    # browser, so its origin must be in connect-src when configured.
+    connect_src = "'self'"
+    proxy_url = (os.environ.get('NEXUS_IRONRDP_PROXY_URL') or '').strip()
+    if proxy_url:
+        try:
+            from urllib.parse import urlparse as _up
+            _parsed = _up(proxy_url)
+            if _parsed.scheme and _parsed.netloc:
+                connect_src += " %s://%s" % (_parsed.scheme, _parsed.netloc)
+        except ValueError:
+            pass
     response.headers['Content-Security-Policy'] = (
         f"default-src 'self'; script-src {script_src}; style-src 'self'; "
-        "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+        f"img-src 'self' data:; connect-src {connect_src}; base-uri 'none'; "
         "object-src 'none'; frame-ancestors 'none'; form-action 'self'")
     response.headers['Cache-Control'] = 'no-store'
     if request.is_secure:
@@ -1478,6 +1507,7 @@ NATIVE_REMOTE_FLAG_ENV = 'NEXUS_NATIVE_REMOTE_ENABLED'
 NATIVE_REMOTE_TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
 IRONRDP_PIN = 'ironrdp-v0.17.0'
 IRONRDP_PKG_URL = '/static/js/remote/ironrdp-pkg/'
+IRONRDP_REAL_ASSETS = ('iron-remote-desktop.js', 'iron-remote-desktop-rdp.js')
 IRONRDP_STUB_ASSETS = ('manifest.json', 'ironrdp-stub.js', 'ironrdp-stub.wasm')
 NOVNC_PIN = 'v1.7.0'
 
@@ -1486,6 +1516,73 @@ def native_remote_enabled():
     """Whether the native viewer mount is enabled for this request."""
     return (os.environ.get(NATIVE_REMOTE_FLAG_ENV, '').strip().lower()
             in NATIVE_REMOTE_TRUTHY)
+
+
+@app.post('/api/devices/<int:device_id>/rdp-preflight')
+@require_auth
+def rdp_preflight(device_id):
+    """Issue a short-lived Devolutions Gateway launch for an RDP device.
+
+    P2 option (b): the browser receives only a proxy credential and an
+    association token; the real target credential is pushed to the Gateway
+    preflight API and never leaves the server. Guacamole remains the default
+    provider; this endpoint is only used when NEXUS_RDP_PROVIDER=ironrdp.
+    """
+    if (app.config.get('NEXUS_RDP_PROVIDER') or '').strip().lower() != 'ironrdp':
+        return _api_error('IronRDP provider is not enabled', 404)
+    user = current_user()
+    device = db.session.get(Device, device_id)
+    if device is None:
+        return _api_error('device not found', 404)
+    if str(device.protocol or '').strip().upper() != 'RDP':
+        return _api_error('device is not an RDP device')
+    if not can_access_device(user, device, 'read'):
+        return _api_error('forbidden', 403)
+    # Protocol-scoped share restriction (P3).
+    share = DeviceShare.query.filter_by(device_id=device.id,
+                                       user_id=user.id).first()
+    if (share is not None and share.protocols is not None
+            and 'rdp' not in [str(p).strip().lower() for p in share.protocols]):
+        return _api_error('protocol_not_allowed', 403)
+
+    from app.egress import resolve_validated_address
+    from app.providers.rdp import load_credentials
+    from app.ironrdp import TokenError, provision_credentials, sign_association
+
+    proxy_url = (app.config.get('NEXUS_IRONRDP_PROXY_URL') or '').strip()
+    if not proxy_url.startswith(('ws://', 'wss://')):
+        return _api_error('IronRDP proxy URL is not configured', 503)
+
+    from app.providers.rdp import _stored_addresses as _rdp_stored
+    stored = _rdp_stored(device)
+    ip_literal = resolve_validated_address(device.host, protocol='rdp',
+                                           port=3389, stored=stored)
+    if not ip_literal:
+        return _api_error('target_not_allowed', 403)
+    try:
+        creds = load_credentials(int(device.id), device.host, ip_literal)
+    except Exception:
+        return _api_error('credential_required', 400)
+    if not creds.username or creds.passwordless:
+        return _api_error('credential_required', 400)
+    try:
+        token = sign_association(app, ip_literal, 3389)
+        proxy_user, proxy_password = provision_credentials(
+            app, token, creds.username, creds.password)
+    except TokenError:
+        return _api_error('gateway_unavailable', 503)
+
+    log_redacted('ironrdp_credentials_issued', user.id, meta={
+        'device_id': int(device.id), 'outcome': 'success'})
+    return jsonify({
+        'kind': 'ironrdp',
+        'token': token,
+        'proxy_url': proxy_url,
+        'destination': f'{ip_literal}:3389',
+        'username': proxy_user,
+        'password': proxy_password,
+        'retryable': False,
+    })
 
 
 @app.get(IRONRDP_PKG_URL)
