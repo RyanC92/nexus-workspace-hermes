@@ -138,7 +138,7 @@ jobs:
       # yet (see docs/PROVENANCE.md).
       - name: SBOM (informational)
         continue-on-error: true
-        uses: anchore/sbom-action@v0.24.3
+        uses: anchore/sbom-action@v0.24.4
         with:
           image: nexus-workspace:ci
           format: spdx-json
