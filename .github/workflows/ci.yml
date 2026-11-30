@@ -437,11 +437,11 @@ jobs:
           docker run --rm -v /tmp/nexus-ci-db:/data \
             -e DATABASE_URL=sqlite:////data/nexus.sqlite \
             nexus:ci flask db current | tee /tmp/nexus-ci-db/current.txt
-          grep -q '0003 (head)' /tmp/nexus-ci-db/current.txt
+          grep -q '0004 (head)' /tmp/nexus-ci-db/current.txt
           docker run --rm -v /tmp/nexus-ci-db:/data \
             -e DATABASE_URL=sqlite:////data/nexus.sqlite \
             nexus:ci python -c "import sqlite3; print(sqlite3.connect('/data/nexus.sqlite').execute('select version_num from alembic_version').fetchone()[0])" \
-            | grep -qx 0003
+            | grep -qx 0004
       - name: Container runs as non-root
         run: |
           test "$(docker run --rm -e DATABASE_URL=sqlite:////tmp/nexus-id-check.sqlite nexus:ci id -u)" = "10001"

@@ -394,6 +394,7 @@ class DeviceShare(db.Model):
     device_id = db.Column(db.Integer, db.ForeignKey('device.id'), nullable=False, index=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     permission = db.Column(db.String(20), nullable=False, default='read')
+    protocols = db.Column(db.JSON, nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
 
 
@@ -1898,7 +1899,8 @@ def list_device_shares(device_id):
     if not can_manage_device(user, device):
         return _api_error('forbidden', 403)
     shares = DeviceShare.query.filter_by(device_id=device.id).all()
-    return jsonify({'shares': [{'user_id': s.user_id, 'permission': s.permission} for s in shares]})
+    return jsonify({'shares': [{'user_id': s.user_id, 'permission': s.permission,
+                                'protocols': s.protocols} for s in shares]})
 
 
 @app.post('/api/devices/<int:device_id>/shares')
@@ -1927,14 +1929,27 @@ def share_device(device_id):
         return _api_error('permission must be read or control')
     if permission == 'control' and not has_permission(user, 'device:control'):
         return _api_error('forbidden', 403)
+    # Protocol-scoped grants (P3): optional list of allowed protocols.
+    protocols = body.get('protocols', None)
+    if protocols is not None:
+        if not isinstance(protocols, list) or not protocols:
+            return _api_error('protocols must be a non-empty list')
+        normalised = sorted({str(p).strip().lower() for p in protocols})
+        if any(p not in DEVICE_PROTOCOLS for p in normalised):
+            return _api_error('unknown protocol in protocols')
+        protocols = normalised
     share = DeviceShare.query.filter_by(device_id=device.id, user_id=target.id).first()
     if share:
         share.permission = permission
+        if protocols is not None:
+            share.protocols = protocols
     else:
-        db.session.add(DeviceShare(device_id=device.id, user_id=target.id, permission=permission))
+        db.session.add(DeviceShare(device_id=device.id, user_id=target.id,
+                                  permission=permission, protocols=protocols))
     db.session.commit()
     log('device_shared', user.id, detail=permission)
-    return jsonify({'status': 'ok', 'user_id': target.id, 'permission': permission})
+    return jsonify({'status': 'ok', 'user_id': target.id, 'permission': permission,
+                    'protocols': share.protocols if share else protocols})
 
 
 @app.delete('/api/devices/<int:device_id>/shares/<int:user_id>')

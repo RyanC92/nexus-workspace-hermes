@@ -197,8 +197,9 @@ def provider(monkeypatch):
     return provider
 
 
-def make_user(email, role='operator'):
-    user = User(email=email, password_hash='not-a-real-hash', role=role, active=True)
+def make_user(email, role='operator', totp_enabled=True):
+    user = User(email=email, password_hash='not-a-real-hash', role=role, active=True,
+                totp_enabled=totp_enabled)
     db.session.add(user)
     db.session.commit()
     return user.id

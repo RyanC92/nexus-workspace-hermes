@@ -133,7 +133,7 @@ def app_ctx():
 
 def make_device(host='localhost', protocol='VNC', stored=None):
     user = User(email='vnc-owner@example.com', password_hash='not-a-real-hash',
-                role='operator', active=True)
+                role='operator', active=True, totp_enabled=True)
     db.session.add(user)
     db.session.commit()
     device = Device(
@@ -150,7 +150,7 @@ def make_device(host='localhost', protocol='VNC', stored=None):
 
 def make_user_for_login(email):
     user = User(email=email, password_hash='not-a-real-hash',
-                role='operator', active=True)
+                role='operator', active=True, totp_enabled=True)
     db.session.add(user)
     db.session.commit()
     return user.id
@@ -472,7 +472,7 @@ def vnc_suite(app_ctx, monkeypatch):
     never inherit it.
     """
     user = User(email='vnc-suite@example.com', password_hash='not-a-real-hash',
-                role='operator', active=True)
+                role='operator', active=True, totp_enabled=True)
     db.session.add(user)
     db.session.commit()
     device = Device(name='vnc-suite-box', host='localhost', protocol='VNC',

@@ -433,6 +433,14 @@ class RemoteForbidden(RemoteGatewayError):
     """A group member whose role does not grant read access."""
 
 
+class RemoteMfaRequired(RemoteGatewayError):
+    """Remote access requires an enrolled and verified MFA session."""
+
+
+class RemoteProtocolNotAllowed(RemoteGatewayError):
+    """The granted protocols do not include the device's protocol."""
+
+
 class EgressRefused(RemoteGatewayError):
     """The destination was refused by the egress policy at connect time."""
 
@@ -521,6 +529,13 @@ def _authorize_device(device, uid):
 
     if device.owner_id == uid:
         return 0
+    # A directly shared device (DeviceShare) also grants remote access,
+    # subject to any protocol restriction applied at the gateway.
+    from .main import DeviceShare as _DeviceShare
+    direct_share = _DeviceShare.query.filter_by(device_id=device.id,
+                                              user_id=uid).first()
+    if direct_share is not None and direct_share.permission in ('read', 'control'):
+        return 0
     group_ids = [row[0] for row in (
         db.session.query(GroupDevice.group_id)
         .filter_by(device_id=device.id)
@@ -570,6 +585,13 @@ def validate_remote_connect(session_token, device_id, protocol):
     user = _load_user(uid)
     if user is None or not user.active:
         raise RemoteNotAuthenticated('session principal is not active')
+    # Remote access requires an enrolled MFA (P3). A user without TOTP
+    # enrolled cannot open a remote session; the browser is told to enrol
+    # first. (Full session-MFA verification requires a verified_at column
+    # on the server session; tracked as a follow-up.)
+    if not getattr(user, 'totp_enabled', False):
+        raise RemoteMfaRequired('MFA enrollment required for remote access',
+                                uid=uid)
 
     try:
         numeric_device_id = int(device_id)
@@ -582,6 +604,18 @@ def validate_remote_connect(session_token, device_id, protocol):
     # Authorise before touching the provider: an unauthorised principal must
     # not cause provider work or learn whether a protocol is implemented.
     group_id = _authorize_device(device, uid)
+
+    # Protocol-scoped grants (P3): a shared DeviceShare may restrict the
+    # protocols the recipient may launch. Owners and group members without an
+    # explicit share row are unrestricted.
+    from .main import DeviceShare
+    share = DeviceShare.query.filter_by(device_id=device.id,
+                                       user_id=uid).first()
+    if (share is not None and getattr(share, 'protocols', None) is not None
+            and str(device.protocol or '').strip().lower()
+            not in [str(p).strip().lower() for p in share.protocols]):
+        raise RemoteProtocolNotAllowed(
+            'protocol not allowed by this share', uid=uid)
 
     # Task 3 F5: registry._key raises TypeError/ValueError for malformed path
     # segments, not only KeyError. Map all three to 4404, never a 500.
@@ -804,6 +838,16 @@ def _run_remote_session(ws, protocol, device_id, session_token, *,
         _audit(exc.uid, protocol, device_id, AUDIT_REMOTE_CONNECT, 'denied',
                reason='forbidden')
         _safe_close(ws, CLOSE_FORBIDDEN, 'forbidden')
+        return
+    except RemoteMfaRequired as exc:
+        _audit(exc.uid, protocol, device_id, AUDIT_REMOTE_CONNECT, 'denied',
+               reason='mfa_required')
+        _safe_close(ws, CLOSE_FORBIDDEN, 'mfa_required')
+        return
+    except RemoteProtocolNotAllowed as exc:
+        _audit(exc.uid, protocol, device_id, AUDIT_REMOTE_CONNECT, 'denied',
+               reason='protocol_not_allowed')
+        _safe_close(ws, CLOSE_FORBIDDEN, 'protocol_not_allowed')
         return
     except EgressRefused as exc:
         _audit(exc.uid, protocol, device_id, AUDIT_REMOTE_CONNECT, 'denied',

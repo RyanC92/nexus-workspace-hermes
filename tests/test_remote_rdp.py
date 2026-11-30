@@ -67,7 +67,7 @@ def app_ctx():
 
 def make_device(host='localhost', protocol='RDP', stored=None):
     user = User(email='rdp-owner@example.com', password_hash='not-a-real-hash',
-                role='operator', active=True)
+                role='operator', active=True, totp_enabled=True)
     db.session.add(user)
     db.session.commit()
     device = Device(
@@ -305,7 +305,7 @@ def sign_in(client, uid):
 def rdp_suite(app_ctx, monkeypatch):
     """One owner, one RDP device, one live server session and pinned creds."""
     user = User(email='rdp-suite@example.com', password_hash='not-a-real-hash',
-                role='operator', active=True)
+                role='operator', active=True, totp_enabled=True)
     db.session.add(user)
     db.session.commit()
     device = Device(name='rdp-suite-box', host='localhost', protocol='RDP',
@@ -608,7 +608,7 @@ def test_workspace_mounts_external_viewer_when_flag_is_on(client, monkeypatch,
 
 def make_user_for_login(email):
     user = User(email=email, password_hash='not-a-real-hash',
-                role='operator', active=True)
+                role='operator', active=True, totp_enabled=True)
     db.session.add(user)
     db.session.commit()
     return user.id

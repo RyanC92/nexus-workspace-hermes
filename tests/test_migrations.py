@@ -33,7 +33,7 @@ os.environ.pop('OIDC_ISSUER', None)
 from app.main import db as app_db  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-HEAD_REVISION = '0003'
+HEAD_REVISION = '0004'
 APP_TABLES = {
     'user', 'audit', 'recovery_code', 'device', 'group',
     'group_member', 'group_device', 'sessions', 'app_setting',

@@ -207,7 +207,7 @@ def test_device_share_access_and_isolation(client, make_user):
     response = client.post(f"/api/devices/{device_id}/shares", json={"user_id": viewer.id, "permission": "read"})
     assert response.status_code == 200
     shares = client.get(f"/api/devices/{device_id}/shares").get_json()["shares"]
-    assert shares == [{"user_id": viewer.id, "permission": "read"}]
+    assert shares == [{"user_id": viewer.id, "permission": "read", "protocols": None}]
 
     viewer_client = client.application.test_client()
     login(viewer_client, viewer)

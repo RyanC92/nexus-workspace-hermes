@@ -50,6 +50,12 @@
       },
       closeStatus: function (event) {
         if (event.code === 4403) {
+          if (event.reason === 'mfa_required') {
+            return { message: 'Enrol MFA before opening a remote session.' };
+          }
+          if (event.reason === 'protocol_not_allowed') {
+            return { message: 'This share does not allow that protocol.' };
+          }
           return { message: 'Not authorised for this device.' };
         }
         if (event.code === 4404) {
