@@ -8,6 +8,7 @@ Flask-Migrate==4.1.0
 Flask-Sock==0.7.0
 Flask-WTF==1.2.2
 Flask-Limiter==3.12
+Flask-Sock==0.7.0
 Authlib==1.9.10
 requests==2.34.2
 argon2-cffi==25.1.0

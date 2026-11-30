@@ -61,6 +61,42 @@ os.environ.setdefault(
 )
 
 
+#: The exact strict-CSP header every deployment surface must emit. RDP, VNC
+#: and the shared regression suite all compare the full header, so the literal
+#: lives in one place instead of being copied three times.
+EXPECTED_CSP = (
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
+    "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+    "form-action 'self'; base-uri 'none'; object-src 'none'; "
+    "frame-ancestors 'none'")
+
+
+@pytest.fixture()
+def expected_csp():
+    """Return the approved strict-CSP header as one shared literal."""
+    return EXPECTED_CSP
+
+
+@pytest.fixture()
+def strict_template():
+    """Assert the strict-CSP host-page invariants in exactly one place.
+
+    Task 7 finding 8: the RDP and VNC mount tests duplicated the same four
+    checks. Both now call this helper, so a template regression cannot pass
+    one suite and fail the other.
+    """
+    import re
+
+    def assert_strict_template(page):
+        # Every script tag carries a src; no inline script survives.
+        assert not re.search(r'<script(?![^>]*\bsrc=)', page, re.I)
+        assert '<style' not in page.lower()
+        assert not re.search(r'\sstyle=', page, re.I)
+        assert not re.search(r'\son[a-z]+=', page, re.I)
+
+    return assert_strict_template
+
+
 @pytest.fixture(autouse=True)
 def _reset_rate_limit_counters():
     """Clear process-global limiter counters around every test."""

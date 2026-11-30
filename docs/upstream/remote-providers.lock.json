@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json.schemastore.org/unknown.json",
+  "schema": 1,
+  "generated": "2026-11-28",
+  "authority": "docs/upstream/remote-providers-inventory.md",
+  "note": "No runtime fetch. The commit SHA is the identity; artifact hashes are provenance checks. Renovate watches the pin strings in this file.",
+  "packages": {
+    "ironrdp": {
+      "pin": "ironrdp-v0.17.0",
+      "tag_object": "02b0b9ca9e4e9f77a9562dab003626f8006e30f5",
+      "commit": "11a0810cfbbabd8b8023875a05e3041216d4b01b",
+      "license": [
+        "MIT",
+        "Apache-2.0"
+      ],
+      "license_used": "Apache-2.0",
+      "patches": [],
+      "vendor_path": "app/static/vendor/ironrdp/",
+      "stub_path": "app/static/js/remote/ironrdp-pkg/ironrdp-v0.17.0/",
+      "artifacts": {
+        "source-tarball.tar.gz": "733bc2c61d13f63d7f4103baa2458d8185c0d54d98a72ea7d2098f92f0f47b57",
+        "web-client/iron-remote-desktop/package-lock.json": "1bde8e4e81a1fdc5c3b0f242876c25b95429c9348056999b8f7296e40f4b8d84",
+        "web-client/iron-remote-desktop-rdp/package-lock.json": "299b8ed46c3323f356924aa7fb1c6d068110a4087afeda69c03c4901259d2088",
+        "web-client/iron-svelte-client/package-lock.json": "a8bad0b2554823e566d83c69e4cbdb79be37dfc8bae7323cbbd5c17b45a3abed"
+      }
+    },
+    "novnc": {
+      "pin": "v1.7.0",
+      "tag_object": "9e7def8703ac3234c4bae0cd08663f5dd526ee22",
+      "commit": "63107bd06d9e1f6136ff21aeda8cd62cbf0d433e",
+      "license": [
+        "MPL-2.0"
+      ],
+      "license_used": "MPL-2.0",
+      "patches": [],
+      "vendor_path": "app/static/vendor/novnc/",
+      "artifacts": {
+        "source-tarball.tar.gz": "06dac239be3973ed79a00e357a68aab996e6ed2fd496ee2cc6e6a34020344ac9"
+      }
+    }
+  },
+  "toolchain": {
+    "rust": "1.89.0",
+    "wasm_target": "wasm32-unknown-unknown",
+    "wasm_pack": "0.13.1",
+    "node": "26.13.0",
+    "npm": "11.20.0",
+    "npm_install": "npm ci"
+  },
+  "monitoring": {
+    "dependabot": ".github/dependabot.yml",
+    "renovate": "renovate.json",
+    "automerge": false,
+    "auto_deploy": false
+  }
+}

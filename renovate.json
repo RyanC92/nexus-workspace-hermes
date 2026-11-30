@@ -1,0 +1,57 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "automerge": false,
+  "dependencyDashboard": true,
+  "prConcurrentLimit": 5,
+  "labels": [
+    "dependencies",
+    "needs-review"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "IronRDP Rust tag pin in docs/upstream/remote-providers.lock.json",
+      "fileMatch": [
+        "^docs/upstream/remote-providers\\.lock\\.json$"
+      ],
+      "matchStrings": [
+        "\"pin\":\\s*\"ironrdp-v(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "Devolutions/IronRDP",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver",
+      "extractVersionTemplate": "^ironrdp-v(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "description": "noVNC tag pin in docs/upstream/remote-providers.lock.json",
+      "fileMatch": [
+        "^docs/upstream/remote-providers\\.lock\\.json$"
+      ],
+      "matchStrings": [
+        "\"pin\":\\s*\"v(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "novnc/noVNC",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchManagers": [
+        "custom.regex",
+        "pip_requirements",
+        "github-actions",
+        "dockerfile"
+      ],
+      "labels": [
+        "upstream",
+        "needs-review"
+      ]
+    }
+  ]
+}

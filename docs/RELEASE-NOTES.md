@@ -1,5 +1,94 @@
 # Release notes and deployment gates
 
+## 2026-11-28 - Native RDP/VNC providers: hard release gate and migration gate
+
+**Status: hard release gate for the flag-gated native viewers. No schema
+change, no migration, and no change to the Guacamole redirect.**
+
+### Required before enabling `NEXUS_NATIVE_REMOTE_ENABLED`
+
+- [ ] **Provision the server-side credential stores.** `NEXUS_RDP_CREDENTIALS`
+      and `NEXUS_VNC_CREDENTIALS` are JSON objects keyed by device id, with a
+      mandatory `host` pin (and an optional `address` pin) per entry. A
+      missing or mismatched pin fails closed as `provider_misconfigured`
+      before any dial. The stores are **validated but not consumed** by this
+      release: `build_target` pins and validates each entry and discards it,
+      and the NLA/RFB bridge that `credentials_for()` feeds is
+      **not yet wired**. An empty store therefore leaves the handshake path
+      with no credential to use; it does not fall back to another credential.
+      See [`docs/secrets.md`](secrets.md).
+- [ ] **Wire the variables into the `nexus` service environment** (compose or
+      deployment override) and keep the values in the host `.env` at mode
+      0600. They are never stored in the database.
+- [ ] **Record pins and hashes.** IronRDP `ironrdp-v0.17.0` and noVNC
+      `v1.7.0` must match
+      [`docs/upstream/remote-providers-inventory.md`](upstream/remote-providers-inventory.md),
+      the lock manifest and the vendored artifact SHA-256.
+- [ ] **Fix the TLS proxy.** Forward the public **Host header** and
+      `X-Forwarded-Proto: https` (ProxyFix `x_proto=1`) and pass the WebSocket
+      upgrade headers. Otherwise every handshake closes 4403.
+- [ ] **Pass staging and obtain human approval.** Run
+      [`docs/runbooks/remote-providers-staging.md`](runbooks/remote-providers-staging.md)
+      and record the completed matrix; a green pipeline is not approval.
+- [ ] **Record the rollback path:** flag off plus the previous approved image
+      digest. There is no auto-deploy.
+
+### Behaviour changes
+
+- `NEXUS_NATIVE_REMOTE_ENABLED` defaults off. With it off, the workspace is
+  unchanged and RDP/VNC actions keep using Guacamole. With it on, the
+  workspace renders a native viewer for `/?device=<id>` and connects through
+  the authenticated gateway; the gateway still enforces session and group
+  authorization on every handshake.
+- Credentials stay server-side and are **validated but not consumed** today.
+  `build_target` reads each entry in process, checks its shape and pins, and
+  discards it; the current byte proxy never receives credential material.
+  `credentials_for()` is reserved for an NLA/RFB authentication bridge that
+  is **not yet wired**. The store never appears in the database, audit rows,
+  logs or a browser response.
+- `SOCK_SERVER_OPTIONS` bounds WebSocket frames (`max_message_size` 1 MiB,
+  `ping_interval` 25 s, `receive_bytes` 64 KiB). Tune only with a staging run.
+
+### Known limitations
+
+- **Live-session revocation (Task 4 F5):** revocation applies on the next
+  handshake; an already-open stream continues until one side closes. Flag off
+  and a container recreate drop all native streams.
+- **Viewer decode (Task 6 N1/N2):** until the built IronRDP bundle replaces
+  the stub, the viewer is a transport shell. Staging validates handshake,
+  authZ, audit, CSP and byte flow, not rendered pixels; repeat the human
+  DevTools pass after each bundle change.
+- **Password-protected VNC** is not supported by the byte-proxy slice and
+  fails closed (Task 7 finding 7).
+- **Read grants connect:** the existing `read` group role can open a native
+  session, matching the shared-device read rule. Treat group membership as
+  remote-desktop access.
+
+### Rollback
+
+1. Set `NEXUS_NATIVE_REMOTE_ENABLED=0` and recreate the `nexus` container;
+   the Guacamole path is unchanged and immediately available.
+2. Redeploy the previous approved image digest; do not rebuild.
+3. **Flag off is not an access control.** `NEXUS_NATIVE_REMOTE_ENABLED` gates
+   rendering, not authorization: the gateway keeps authorising handshakes and
+   already-open streams keep running. To actually block a user or host, revoke
+   sessions/disable the accounts and remove the destination from
+   `NEXUS_EGRESS_ALLOWLIST` (or stop the container).
+4. Verify sign-in, the Guacamole redirect, audit reads and health.
+5. Record the failing gate and the restored digest in the change ticket.
+
+Provider-only updates ship no schema change, so rollback does not touch the
+database. If a future update includes a migration, use the Alembic gate and a
+tested restore rather than a downgrade.
+
+### Guacamole migration gate
+
+**Guacamole redirect remains until explicit migration decision.** This
+release runs both paths side by side. Removing or replacing the redirect is a
+separate change that requires the staging/rollback evidence and the written
+decision described in the staging runbook; it is not implied by enabling the
+native flag.
+
 ## 2026-11-27 — Final fix wave: adopted MFA rows, CI head, doc reconciliation
 
 **Status: behaviour change for adopted authenticator rows; CI correction. No

@@ -13,6 +13,32 @@ Build a **self-hosted Docker, multi-user remote-access workspace** with one unif
 - `guacamole/`: prior Guacamole/guacd gateway deployment notes and compose. **Independent stack**; NEXUS does not automatically configure or authorize it.
 - `README.md`: exact start instructions and known gaps.
 
+## Merged implementation status (2026-11-28)
+
+Status lines only. The architecture and task background below are the original brief
+and are unchanged.
+
+- **P0 security hardening — complete, merged** at `40c39fb` (squash of
+  `feat/p0-risk-first`): server-side RBAC, TOTP envelope encryption with an
+  external KEK, server-side sessions with revocation, egress allowlist/netguard,
+  shared rate limiter and strict CSP, Alembic `0001_baseline` → `0002_lifecycle`,
+  account lifecycle and OIDC match by issuer+subject, separated app/gateway/db
+  networks, and backup/restore.
+- **Native RDP/VNC — complete, merged** at `e239746` (merge of
+  `feat/native-rdp-vnc`): native providers, authenticated gateway/WebSocket
+  proxy, browser viewers, CI pipeline, staging/update runbooks and regression
+  suites.
+- **Suites green at merge:** SQLite `430 passed, 3 skipped`; PostgreSQL
+  `432 passed, 1 skipped`; `ruff` and `bandit` clean.
+- **Native flag is off by default** (`NEXUS_NATIVE_REMOTE_ENABLED=0`). The
+  Guacamole redirect remains the default RDP/VNC path and is **still interim**:
+  it stays until the staging matrix is validated against real hosts and an
+  explicit migration decision is recorded (`docs/runbooks/remote-providers-staging.md`,
+  `docs/RELEASE-NOTES.md`).
+- Remaining P1/P2 gaps (SSH transport, credential brokering, lockout policy,
+  per-device session dashboard, production hardening) are unchanged and listed
+  in `README.md` and below.
+
 ## Prioritized agent tasks
 
 ### P0 — Security and release blockers
@@ -111,7 +137,10 @@ starting point and are **obsolete**. Current state (verified 2026-11-27):
 
 > Inspect the NEXUS Day 1 ZIP and README. Do not assume the demo workspace is connected to real infrastructure. First run the Docker stack locally, reproduce login + TOTP + logout, and report all failing tests and security gaps. Then implement P0 controls and persisted RBAC/device models before touching remote desktop integrations. Keep Moonlight and enterprise SSO expansion out of Day 1. Make each change testable and document all tradeoffs. Do not deploy to the internet or use production credentials.
 
-## Paused pivot (2026-11-27, main @ 005064c)
+## Paused pivot (2026-11-27, main @ 005064c) — RESOLVED 2026-11-28
+
+The native RDP/VNC pivot below was resumed, completed and merged at `e239746`;
+this section is historical. TLS lockdown is still not merged.
 
 - PAUSED: TLS lockdown slice (Caddy + `NEXUS_SECURE_COOKIES=1` + ProxyFix, Tailscale-only). Design scoped, worktree `feat/tls-lockdown` created, no code merged. Resume in a new session.
 - NEXT PIVOT: native RDP — fork Guacamole and integrate as embedded UI sessions, not new-tab redirection. Open question carried over: fork-for-custom-client vs upstream-API-first (server-minted tunnel tokens via NEXUS-proxied WebSocket). Decide before designing.

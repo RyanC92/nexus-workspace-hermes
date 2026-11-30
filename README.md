@@ -1,6 +1,6 @@
 # Nexus Workspace
 
-**Status: Day 1 release candidate (v0.1.0), NOT production ready for P2 remote transports.** See `docs/RELEASE.md` for the deploy, backup-drill, rollback and sign-off checklist; `/readyz` reports database and rate-limit backend readiness. This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API. RDP **and VNC** launches are **authorized by NEXUS before** any Guacamole gateway session is created; SSH has a real authorization/session stub but no transport yet, and RustDesk hands off to the native client without browser embedding. The workspace dashboard is bound to real server data: visible devices from `GET /api/devices`, authorized `RemoteSession` rows from `GET /api/sessions`, and a paginated audit feed from `GET /api/audit`. Terminal input and SFTP file browsing are explicitly **pending/unavailable** until the P2 transports land; no shell output or sample files are rendered. See `docs/UI_SECURITY.md` for the clipboard, keyboard and CSP notes.
+**Status: Day 1 release candidate (v0.1.0), NOT production ready for P2 remote transports.** See `docs/RELEASE.md` for the deploy, backup-drill, rollback and sign-off checklist; `/readyz` reports database and rate-limit backend readiness. This package adds a real Flask/SQLAlchemy authentication gate (local password + required TOTP; optional OIDC), PostgreSQL, and Docker to the previous interactive NEXUS mockup. Device inventory (tags, folders, favorites, sharing) is persisted and served by the API. RDP **and VNC** launches are **authorized by NEXUS before** any Guacamole gateway session is created; SSH has a real authorization/session stub but no transport yet, and RustDesk hands off to the native client without browser embedding. The workspace dashboard is bound to real server data: visible devices from `GET /api/devices`, authorized `RemoteSession` rows from `GET /api/sessions`, and a paginated audit feed from `GET /api/audit`. Terminal input and SFTP file browsing are explicitly **pending/unavailable** until the P2 transports land; no shell output or sample files are rendered. See `docs/UI_SECURITY.md` for the clipboard, keyboard and CSP notes. A native RDP/VNC viewer is available behind `NEXUS_NATIVE_REMOTE_ENABLED` (default off); the Guacamole redirect remains the default until an explicit migration decision.
 
 ## Local start
 
@@ -147,6 +147,85 @@ procedure, disaster recovery and volume-snapshot notes are in `docs/BACKUP.md`.
 
 The gateway is published on `127.0.0.1:8081` while NEXUS owns `127.0.0.1:8080`; the Settings default is `http://127.0.0.1:8081/guacamole/`. Change it in **Settings → RDP gateway** for any other host/port. Never expose the gateway or RDP/3389 publicly.
 
+## Native RDP/VNC viewers (flag-gated)
+
+Native in-browser RDP (IronRDP/WASM) and VNC (noVNC) viewers ship behind
+`NEXUS_NATIVE_REMOTE_ENABLED`, **off by default**. While the flag is off the
+workspace is unchanged and RDP/VNC device actions keep using the Guacamole
+gateway. With the flag on, the workspace renders a canvas viewer for
+`/?device=<id>`; the gateway still enforces the server-side session and group
+role on every WebSocket handshake.
+
+**Hard release gate.** Do not enable the flag in production until all of the
+following are true:
+
+- `NEXUS_RDP_CREDENTIALS` and `NEXUS_VNC_CREDENTIALS` are provisioned in the
+  `nexus` service environment (compose or deployment override) and match the
+  saved device hosts. Each entry carries a mandatory `host` pin; an optional
+  `address` pin must match the dialed literal. Missing or mismatched pins fail
+  closed as `provider_misconfigured` before any connection.
+- The artifact passed the staging matrix in
+  [`docs/runbooks/remote-providers-staging.md`](docs/runbooks/remote-providers-staging.md)
+  with human approval.
+- The TLS proxy forwards the public **Host header** and
+  `X-Forwarded-Proto: https` (ProxyFix runs with `x_proto=1`). Without them
+  every WebSocket handshake closes 4403.
+- The rollback path (flag off plus the previous image digest) is recorded and
+  rehearsed.
+
+Compose wiring, read from the process environment:
+
+```yaml
+services:
+  nexus:
+    environment:
+      NEXUS_NATIVE_REMOTE_ENABLED: ${NEXUS_NATIVE_REMOTE_ENABLED:-0}
+      NEXUS_RDP_CREDENTIALS: ${NEXUS_RDP_CREDENTIALS:-}
+      NEXUS_VNC_CREDENTIALS: ${NEXUS_VNC_CREDENTIALS:-}
+```
+
+Put the JSON values in the host `.env` (mode 0600). They are server-side
+secrets: they never enter the database, audit rows, logs or a browser
+response. RDP has a migration-only `NEXUS_RDP_ALLOW_UNPINNED=1` escape hatch;
+VNC has none. Credential inventory and rotation:
+[`docs/secrets.md`](docs/secrets.md).
+
+Transport settings live in `SOCK_SERVER_OPTIONS` in `app/main.py`
+(`max_message_size` 1 MiB, `ping_interval` 25 s, `receive_bytes` 64 KiB).
+Tune them per deployment only with a staging run; see the update runbook.
+
+**Resource bounds.** The image runs `gunicorn --workers 2 --threads 4`
+(`gthread`). An open native session keeps one thread for its whole life, so
+the deployment ceiling is **8 concurrently open sessions**
+(`workers x threads`); a further handshake waits for a free thread and times
+out. The staging matrix and Gate B sign off to that ceiling, not to 20
+concurrent viewers. Raising it means changing the worker/thread class and
+re-running the full staging matrix. The staging detail is in
+[`docs/runbooks/remote-providers-staging.md`](docs/runbooks/remote-providers-staging.md).
+
+Residual risks and known limitations:
+
+- **Live-session revocation (Task 4 F5):** revoking a session stops the next
+  handshake, but a stream that is already open keeps proxying bytes until one
+  side closes. Flag off and a container recreate drop all native streams.
+- **Viewer decode (Task 6 N1):** until the vendored IronRDP bundle replaces the
+  stub, the viewer is a transport shell; it forwards input/resize and proves
+  the gateway path but does not render a remote desktop.
+- **Browser proof (Task 6 N2):** CI asserts CSP tokens and static conformance;
+  repeat the DevTools pass after each bundle change.
+- **Password-protected VNC** is not supported by the byte-proxy slice; the
+  viewer fails closed.
+
+**Guacamole migration gate:** Guacamole redirect remains until explicit migration decision.
+This release ships no removal; the redirect is still tested in staging and
+remains the fallback when the native flag is off.
+
+Runbooks:
+[`docs/runbooks/remote-providers-update.md`](docs/runbooks/remote-providers-update.md)
+(update, staging, promote, rollback, maintenance) and
+[`docs/runbooks/remote-providers-staging.md`](docs/runbooks/remote-providers-staging.md)
+(staging validation and approval gates).
+
 ## Known limitations / production blockers
 
 - Device inventory persistence, tagging, favorites and owner/folder sharing are implemented and authorized server-side. SSH is an authorization/session stub with no transport; RustDesk is a native-client handoff, not browser embedding. The workspace activity feed and Audit Logs page read the real `/api/audit` endpoint. Terminal input, SFTP file browsing and automations remain unavailable; credential brokering is still missing.
@@ -161,9 +240,9 @@ The gateway is published on `127.0.0.1:8081` while NEXUS owns `127.0.0.1:8080`; 
 - Rate-limit counters use Redis and are shared by both gunicorn workers; losing Redis resets the windows. Counter storage is ephemeral and not persisted. `NEXUS_TRUSTED_PROXY_HOPS` assumes the TLS proxy appends `X-Forwarded-For`; a direct client can otherwise spoof its bucket.
 - `POST /api/auth/revoke-sessions` and `DELETE /api/auth/sessions` delete every server-side session for the caller, and logout deletes its own; there is still no per-device listing or revocation dashboard. Full account lockout policy is not implemented.
 - Authenticated OIDC users are matched only to pre-bound subjects under the single configured issuer. Validate provider MFA claims and account lifecycle requirements before enterprise use.
-- RDP and VNC use a server-side Guacamole REST launch gate and `remote_session` lifecycle. Legacy localStorage gateway mappings are ignored; full WebSocket tunneling, recording and credential brokering are P2. SSH transport and browser terminal are also P2.
+- RDP and VNC use a server-side Guacamole REST launch gate and `remote_session` lifecycle by default; the native WebSocket tunnel and browser viewers are merged but stay behind `NEXUS_NATIVE_REMOTE_ENABLED` (off). Legacy localStorage gateway mappings are ignored; session recording and credential brokering are P2. SSH transport and browser terminal are also P2.
 - Legacy mockup uses localStorage for Guacamole URLs and ID mappings; these are not secrets, but production mappings must be server-managed and authorized.
-- CSP is same-origin only (`default-src 'self'`, `script-src 'self'`, `style-src 'self'`); scripts and styles are external bundles under `app/static`, so inline code is refused rather than permitted by a nonce/hash. `frame-ancestors 'none'`, `object-src 'none'` and `base-uri 'none'` close framing and injection paths.
+- CSP is same-origin only (`default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, `style-src 'self'`, `connect-src 'self'`); scripts and styles are external bundles under `app/static`, so inline code is refused rather than permitted by a nonce/hash. `'wasm-unsafe-eval'` is required by the IronRDP WASM build and does not enable string-to-code eval. The native RDP viewer slice is gated by `NEXUS_NATIVE_REMOTE_ENABLED` (default off) and serves its WASM stub same-origin. `frame-ancestors 'none'`, `object-src 'none'` and `base-uri 'none'` close framing and injection paths.
 - Security, integration, and deployment tests must pass before operational access.
 
 See `docs/AGENT_HANDOFF.md` for acceptance criteria and Day 2 boundaries.

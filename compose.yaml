@@ -40,6 +40,14 @@ services:
       OIDC_REQUIRE_VERIFIED_EMAIL: ${OIDC_REQUIRE_VERIFIED_EMAIL:-1}
       # Egress allowlist for device targets (SSRF guard); empty = deny private.
       NEXUS_EGRESS_ALLOWLIST: ${NEXUS_EGRESS_ALLOWLIST:-}
+      # Native RDP/VNC viewers (docs/runbooks/remote-providers-staging.md).
+      # Empty defaults keep the native path closed: the flag is off and
+      # neither store carries a credential to consume until an operator
+      # provisions and validates them. See the hard release gate in
+      # docs/secrets.md.
+      NEXUS_NATIVE_REMOTE_ENABLED: ${NEXUS_NATIVE_REMOTE_ENABLED:-0}
+      NEXUS_RDP_CREDENTIALS: ${NEXUS_RDP_CREDENTIALS:-}
+      NEXUS_VNC_CREDENTIALS: ${NEXUS_VNC_CREDENTIALS:-}
       # Redis outage policy: 0 = fail closed, 1 = fail open.
       RATELIMIT_SWALLOW_ERRORS: ${RATELIMIT_SWALLOW_ERRORS:-0}
       # Proxy hops for ProxyFix; NEXUS_TRUSTED_PROXY_HOPS is the P0 spelling.

@@ -3,6 +3,7 @@ Flask==3.1.3
 Flask-SQLAlchemy==3.1.1
 Flask-WTF==1.2.2
 Flask-Limiter==3.12
+Flask-Sock==0.7.0
 Flask-Migrate==4.1.0
 # Authenticated WebSocket upgrade for the native remote gateway (Flask-Sock
 # pins simple-websocket transitively).

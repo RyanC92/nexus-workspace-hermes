@@ -314,6 +314,100 @@ jobs:
           NEXUS_SECURE_COOKIES: "0"
         run: python -m pytest -q
 
+  sbom:
+    name: SBOM (CycloneDX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install deterministic runtime dependencies
+        run: pip install --require-hashes -r requirements.lock
+      - name: Install SBOM generator (pinned)
+        run: pip install cyclonedx-bom==9.0.0
+      - name: Generate the CycloneDX SBOM for the installed dependency set
+        run: cyclonedx-py environment --output-format JSON --output-file sbom.cdx.json
+      - name: Bundle the pinned remote-provider inventory with the SBOM
+        run: cp docs/upstream/remote-providers.lock.json sbom-remote-providers.lock.json
+      - name: Upload the SBOM artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom
+          path: |
+            sbom.cdx.json
+            sbom-remote-providers.lock.json
+          if-no-files-found: error
+          retention-days: 30
+
+  license-scan:
+    name: License scan (dependency policy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install deterministic runtime dependencies
+        run: pip install --require-hashes -r requirements.lock
+      - name: Install license reporter (pinned)
+        run: pip install pip-licenses==5.5.5
+      - name: Enforce the dependency license policy
+        run: |
+          pip-licenses --from=all --format=json --output-file licenses.json
+          python - <<'PY'
+          import json
+          import re
+          import sys
+
+          denied = re.compile(
+              r'^\s*(?:A?GPL|GNU (?:Affero )?General Public|GPL)'
+              r'|^\s*SSPL|Server Side Public'
+              r'|^\s*BUSL|Business Source'
+              r'|Commons Clause|Non[- ]Commercial|CC[- ]BY[- ]NC',
+              re.I,
+          )
+          data = json.load(open('licenses.json', encoding='utf-8'))
+          bad = []
+          for package in data:
+              license_text = package.get('License') or ''
+              for token in re.split(r'[;,]', license_text):
+                  if denied.search(token.strip()):
+                      bad.append((package['Name'], package['Version'],
+                                  license_text))
+                      break
+          for name, version, license_text in bad:
+              print('denied license: %s==%s: %s' % (name, version, license_text))
+          if bad:
+              sys.exit(1)
+          print('license policy ok: %d packages' % len(data))
+          PY
+      - name: Verify the vendored upstream licenses are allowlisted
+        run: |
+          python - <<'PY'
+          import json
+
+          allowed = {'MIT', 'Apache-2.0', 'MPL-2.0'}
+          lock = json.load(open('docs/upstream/remote-providers.lock.json',
+                                encoding='utf-8'))
+          for name, entry in lock['packages'].items():
+              licenses = set(entry.get('license') or [])
+              if not licenses or not licenses & allowed:
+                  raise SystemExit(
+                      '%s: no allowed license recorded: %s'
+                      % (name, sorted(licenses)))
+              outside = licenses - allowed
+              if outside:
+                  raise SystemExit(
+                      '%s: license outside the allowlist: %s'
+                      % (name, sorted(outside)))
+          print('vendored upstream license policy ok')
+          PY
+
   deploy-check:
     name: Deploy configuration and migration entrypoint
     runs-on: ubuntu-24.04
