@@ -241,3 +241,20 @@ def test_host_page_invariant_assertions_have_one_definition():
         assert 'strict_template' in source
         # The inline-only-script regex now lives in the shared helper only.
         assert r'<script(?![^>]*\bsrc=)' not in source
+
+
+IRONRDP_ASSETS = ROOT / 'app' / 'static' / 'ironrdp'
+
+
+def test_vendored_ironrdp_assets_present_and_parse():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is unavailable in this environment')
+    for name in ('iron-remote-desktop.js', 'iron-remote-desktop-rdp.js'):
+        path = IRONRDP_ASSETS / name
+        assert path.is_file(), f'missing vendored asset {name}'
+        result = subprocess.run([node, '--check', str(path)],
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, '%s: %s' % (path, result.stderr)
+    assert (IRONRDP_ASSETS / 'LICENSE-APACHE').is_file()
+    assert (IRONRDP_ASSETS / 'LICENSE-MIT').is_file()

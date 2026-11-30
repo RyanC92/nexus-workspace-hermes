@@ -110,3 +110,19 @@ re-pin, the patch is a reviewed file under `docs/upstream/patches/<package>-<pin
 applied by the build script after the clean checkout, with its origin issue
 and the exact pin recorded in this file. Patches never live inside the
 upstream or vendored directories, so a bundle bump is a clean replace.
+
+## Devolutions Gateway viewer (P2, optional)
+
+Vendored under `app/static/ironrdp/` (option (b) transport). Source:
+Devolutions/IronRDP npm packages, consumed under MIT OR Apache-2.0.
+
+| package | pinned version | license | note |
+| --- | --- | --- | --- |
+| `@devolutions/iron-remote-desktop` | 0.12.0 | MIT OR Apache-2.0 | viewer shell; keep notices |
+| `@devolutions/iron-remote-desktop-rdp` | 0.8.0 | MIT OR Apache-2.0 | RDP WASM backend |
+| Devolutions Gateway | v2026.3.3 (image) | Apache-2.0 | WebSocket transport; provisioner keys |
+
+The Gateway is opt-in via `NEXUS_RDP_PROVIDER=ironrdp` and the compose
+`gateway` service. Guacamole remains the default. The in-page mount is
+wired in `app/static/app.js` (`openIronRdp`); full verification requires a
+live Gateway and browser.
