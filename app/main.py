@@ -680,8 +680,10 @@ def require_auth(view):
                 return redirect(url_for('login'))
         if (sid or 'sv' in session) and not user.totp_enabled:
             uid = user.id
+            pending_sv = user.session_version or 0
             session.clear()
             session['pending_uid'] = uid
+            session['pending_sv'] = pending_sv
             return redirect(url_for('mfa'))
         return view(*args, **kwargs)
     return inner
@@ -1348,6 +1350,7 @@ def login():
             session['corr'] = correlation
             session['login_cid'] = correlation
             session['pending_uid'] = user.id
+            session['pending_sv'] = user.session_version or 0
             log('password_valid', user.id, correlation)
             return redirect(url_for('mfa'))
         log('login_failed')
@@ -1363,6 +1366,15 @@ def mfa():
         return redirect(url_for('login'))
     correlation_id = (session.get('corr') or session.get('login_cid')
                       or secrets.token_hex(8))
+    if session.get('pending_sv') != (user.session_version or 0):
+        # The account's session epoch moved after the password step
+        # (admin MFA/password reset, role change, session revoke), so
+        # this pending login is stale. Never mint or expose an
+        # enrollment seed for it; make them prove the password again.
+        # A missing pending_sv (pre-fix cookie) is treated as stale.
+        log('mfa_pending_stale', user.id, correlation_id)
+        session.clear()
+        return redirect(url_for('login'))
     try:
         seed = user_seed(user)
     except InvalidToken:
@@ -1444,6 +1456,7 @@ def oidc_callback():
     session['corr'] = correlation
     session['login_cid'] = correlation
     session['pending_uid'] = user.id
+    session['pending_sv'] = user.session_version or 0
     log('oidc_valid', user.id, correlation)
     return redirect(url_for('mfa'))
 
