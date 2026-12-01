@@ -315,7 +315,11 @@ def test_production_startup_guards_and_compose_backend():
     assert 'read_only: true' in compose
     assert 'cap_drop:' in compose
     assert 'no-new-privileges:true' in compose
-    # Both published ports are loopback-bound (nexus + optional gateway).
-    assert compose.count('ports:') == 2  # nexus + optional gateway (both loopback)
+    # Every published port is loopback-bound: nexus, optional gateway, tls-proxy.
+    port_blocks = re.findall(r'^\s*ports:\s*\n((?:\s*-\s*"[^"]+"\s*\n)+)', compose, re.M)
+    assert len(port_blocks) == 3, 'expected ports: in nexus, gateway and tls-proxy'
+    published = re.findall(r'"([^"]+)"', ''.join(port_blocks))
+    assert published, 'compose.yaml publishes no ports'
+    assert all(entry.startswith('127.0.0.1:') for entry in published), published
     assert '127.0.0.1:7171:7171' in compose
     assert '127.0.0.1:8080:8080' in compose

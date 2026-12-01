@@ -69,7 +69,7 @@ def _services_section(compose_text):
     try:
         start = lines.index('services:')
     except ValueError:  # pragma: no cover - compose.yaml always has services
-        raise AssertionError('compose.yaml has no top-level services: block')
+        raise AssertionError('compose.yaml has no top-level services: block') from None
     body = []
     for line in lines[start + 1:]:
         if line.strip() and not line.startswith(' '):
