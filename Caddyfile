@@ -1,0 +1,43 @@
+# NEXUS TLS termination.
+#
+# Caddy is the deployed edge: compose publishes 80 and 443 on host loopback
+# only. It obtains and renews certificates automatically (ACME for a real
+# DOMAIN, its local CA for development) and forwards every request to NEXUS
+# over the frontend bridge. Caddy never joins the backend network, so it has no
+# route to PostgreSQL or Redis.
+#
+# Environment (set by compose, documented in .env.example):
+#   DOMAIN     public hostname; empty/unset falls back to localhost.
+#   TLS_EMAIL  ACME account contact for expiry notices. The fallback only keeps
+#              the config parseable; set a real mailbox in production.
+{
+	email {$TLS_EMAIL:admin@example.com}
+
+	# Admin API stays inside the container (compose publishes no 2019 port);
+	# the compose healthcheck polls this endpoint.
+	admin 127.0.0.1:2019
+}
+
+# No scheme: Caddy enables automatic HTTPS, serving 443 and redirecting 80.
+{$DOMAIN:localhost} {
+	# Response compression is deliberately OFF: CSRF tokens render in the same
+	# responses as reflected login/flash input and Cache-Control: no-store does
+	# not opt out, so compression is the BREACH precondition. Only re-enable it
+	# for a path scope that never carries secrets, with the acceptance recorded
+	# in docs/threat-model.md.
+	reverse_proxy nexus:8080 {
+		# NEXUS builds redirects, absolute URLs and Secure cookies from these
+		# headers, and ProxyFix trusts exactly one hop
+		# (NEXUS_TRUSTED_PROXY_HOPS=1) - this proxy. Pin the scheme so a
+		# spoofed inbound X-Forwarded-Proto cannot downgrade it; Caddy already
+		# appends the real client address to X-Forwarded-For.
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {host}
+	}
+
+	# Access logs to stderr only, so the container rootfs stays read-only.
+	log {
+		output stderr
+		format console
+	}
+}

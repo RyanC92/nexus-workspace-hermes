@@ -11,10 +11,14 @@
        scripts/check-secrets.sh .env
        docker compose up --build -d
 4. Run `docker compose exec -it nexus flask --app app.main create-user` and enter email, role and a strong password.
-5. Open `http://127.0.0.1:8080`, sign in and enroll TOTP.
+5. Open `https://localhost` (Caddy's local CA; accept the certificate warning or trust its root) and sign in. To trust the CA instead of clicking through the warning, export its root certificate and import it into your trust store:
+   ```bash
+   docker compose cp tls-proxy:/data/caddy/pki/authorities/local/root.crt ./caddy-local-ca.crt
+   ```
+   `caddy-local-ca.crt` is a local artifact — do not commit it. `http://127.0.0.1:8080` stays reachable for debugging, but production forces `Secure` cookies, so the HTTPS edge is the supported entry point. Then mint recovery codes with `POST /api/auth/recovery-codes` (step-up password + current TOTP); there is no recovery-code UI yet.
 6. Shut down with `docker compose down` (do not use `-v` unless you intend to delete database data).
 
-The Docker app is bound to localhost by default; put a properly configured TLS reverse proxy in front of it before any network deployment. **Do not expose this development build to the internet.** The compose stack uses a `frontend` bridge (proxy to nexus) and an internal `backend` bridge (nexus to PostgreSQL/Redis); only nexus publishes a loopback port. See `docs/TOPOLOGY.md` for the network and hardening contract, and `docs/BACKUP.md` for the optional pg_dump sidecar and restore drill.
+The Docker app is bound to localhost by default; the bundled Caddy `tls-proxy` terminates HTTPS on loopback, and any network deployment must keep that edge (or an equivalent hardened proxy) in front of it. **Do not expose this development build to the internet.** The compose stack uses a `frontend` bridge (proxy to nexus) and an internal `backend` bridge (nexus to PostgreSQL/Redis); only nexus publishes a loopback port. See `docs/TOPOLOGY.md` for the network and hardening contract, and `docs/BACKUP.md` for the optional pg_dump sidecar and restore drill.
 
 ## Migrations, dependency lock, and CI
 
@@ -28,10 +32,13 @@ The Docker app is bound to localhost by default; put a properly configured TLS r
 
 - **Split networks.** `compose.yaml` uses `frontend` (proxy ingress)
   and `backend` (NEXUS, Redis, PostgreSQL, backup; `internal: true`, no route
-  off the host). A TLS proxy attaches to `frontend` only and must never join
-  `backend`. PostgreSQL and Redis publish no ports; NEXUS is still published
-  only on `127.0.0.1:8080`. NEXUS keeps OIDC egress through the frontend
-  bridge, so a compromised data-plane container cannot call out.
+  off the host). The bundled Caddy `tls-proxy` attaches to `frontend` only and
+  must never join `backend`; it publishes `127.0.0.1:80` and
+  `127.0.0.1:443` and forwards to `nexus:8080`. PostgreSQL and Redis publish
+  no ports; NEXUS is still published only on `127.0.0.1:8080`, so a remote
+  client cannot bypass the edge (the host itself can still reach the loopback
+  port for debugging). NEXUS keeps OIDC egress through the frontend bridge,
+  so a compromised data-plane container cannot call out.
 - **Least privilege.** The image runs as uid/gid 10001 (no home, no login
   shell); compose pins the same identity, makes the root filesystem read-only
   with a tmpfs `/tmp`, drops all capabilities and sets `no-new-privileges`.
@@ -59,11 +66,86 @@ The Docker app is bound to localhost by default; put a properly configured TLS r
   credentials, session hijacking, SSRF, lateral movement, tenant isolation,
   WebSocket origin and privilege escalation, with residual risks.
 
+### HTTPS smoke test
+
+The stack needs the `.env` created in Local start steps 1-3, including
+`NEXUS_SECRET_KEY`, `POSTGRES_PASSWORD` and `NEXUS_TOTP_KEK`; compose
+refuses to start without them.
+
+```bash
+docker compose up --build -d
+curl -kI  https://localhost/healthz  # 200 + Strict-Transport-Security, no session
+curl -kI  https://localhost/         # 302 -> /login, HSTS on the redirect
+curl -kLI https://localhost/         # follows to /login: final 200 via the proxy
+curl -I   http://localhost/          # 308 -> https://localhost/
+docker compose port tls-proxy 443    # 127.0.0.1:443, never 0.0.0.0 or :::443
+docker compose logs tls-proxy        # access log on stderr; certificate issuance
+```
+
+`-k` is required locally because Caddy's internal CA is not trusted by the
+host; a production `DOMAIN` gets a Let's Encrypt certificate and needs no flag.
+The final 200 must be NEXUS's login page through the proxy, not a Caddy error
+page: the response also carries the app's `Content-Security-Policy` and
+`X-Frame-Options` headers. The authenticated `/` route returns 302 to
+`/login` for an anonymous client, which is why the smoke command follows
+redirects. If the request fails, check `docker compose logs tls-proxy` for
+ACME errors and confirm `nexus` is healthy (`depends_on: service_healthy`
+gates the proxy's start).
+
+### Production topology and certificates
+
+One production topology is supported: keep the compose ports on host loopback
+and forward public TCP 80 and 443 to `127.0.0.1:80` and `127.0.0.1:443`
+(iptables/nftables DNAT, HAProxy, or a tunnel that forwards raw TCP). Set
+`DOMAIN=<public hostname>` and `TLS_EMAIL=<real mailbox>` in `.env`, then let
+Caddy obtain and renew the certificate itself (HTTP-01 on port 80 or TLS-ALPN
+on 443). Certificate/ACME state persists in the `caddy_data` volume, and
+Caddy's autosaved config in `caddy_config`.
+
+- Do **not** change the compose port bindings to `0.0.0.0` to avoid the
+  forwarder: that bypasses the loopback-only edge policy and exposes Caddy
+  directly.
+- DNAT to a loopback address needs `net.ipv4.conf.<iface>.route_localnet=1`
+  on the ingress interface (and compatible `rp_filter`); an L4 proxy such as
+  HAProxy, or a raw-TCP tunnel, avoids that kernel setting.
+- Do **not** run this Caddy on 443 behind a tunnel that already terminates TLS.
+  The app contract expects `X-Forwarded-Proto: https` from this proxy; a second
+  TLS layer needs a different, unsupported configuration.
+- DNS-01 (needed for a wildcard or when inbound 80/443 is impossible) requires
+  a custom Caddy build with a DNS-provider module. The stock `caddy:2-alpine`
+  image cannot do it; treat that as a separate change with its own review.
+
+**Warning: `DOMAIN` flip.** Caddy's healthcheck polls its admin API on
+container loopback `127.0.0.1:2019`, which only proves the config parsed and
+the admin endpoint answers. It does **not** prove certificate issuance or that
+the public name reaches this host. Setting `DOMAIN` before DNS and the
+forwarder work makes ACME fail while `docker compose ps` still shows
+`tls-proxy` healthy; Let's Encrypt then limits you to 5 failed validations per
+hostname per hour. Verify from outside with `curl -I https://$DOMAIN/`.
+
+Edge-container notes:
+
+- Caddy runs as root inside its container (the upstream `caddy:2-alpine`
+  expectation, and its `/data`/`/config` volumes are root-owned). It cannot
+  drop to uid 10001 without an init/chown step. Compensating controls:
+  `cap_drop: ALL` plus only `NET_BIND_SERVICE`, `no-new-privileges`, a
+  read-only rootfs and frontend-only attachment. NEXUS keeps uid 10001.
+- The checked-out `Caddyfile` must be mode `0644`. With all capabilities
+  dropped, container root has no `DAC_OVERRIDE`, so a `0600` file owned by
+  the non-root host user (a umask-077 checkout or a tool-created file) is
+  unreadable and Caddy exits
+  "permission denied". Git stores 100644; fix a local checkout with
+  `chmod 644 Caddyfile`.
+- The admin API is bound to container loopback `127.0.0.1:2019` and compose
+  publishes no 2019 port. Never expose it: it can rewrite the running config.
+
 ## Abuse controls, trusted proxy and cookies
 
 - **Shared rate limiting.** Flask-Limiter counters live in Redis (`RATELIMIT_STORAGE_URI`, default `redis://redis:6379/0?socket_timeout=0.5&socket_connect_timeout=0.5` in `compose.yaml`) so both gunicorn workers enforce one budget. The short connect/read timeouts keep an unreachable Redis from stalling requests, and the Redis service caps memory at 64 MB with `volatile-lru` (counters are ephemeral; eviction under pressure may reset a window). `NEXUS_ENV=production` refuses to start on `memory://`, which would allow one full budget per worker. `RATELIMIT_SWALLOW_ERRORS=0` (default) fails **closed**: while Redis is unavailable, limited requests error instead of running unlimited; set `1` only to prefer availability over abuse control. `POST /api/devices` (the DNS-resolving create path) has its own 20-per-minute per-account limit in addition to the global 120-per-minute limit.
-- **Trusted proxy.** `ProxyFix` trusts the rightmost `NEXUS_TRUSTED_PROXY_HOPS` entries of `X-Forwarded-For`/`X-Forwarded-Proto` (default 1). The TLS proxy must overwrite/append those headers; never expose the app directly with `X-Forwarded-For` trusted, or a client can choose its own rate-limit bucket.
-- **TLS-only cookies and HSTS.** Production forces `SESSION_COOKIE_SECURE` even if `NEXUS_SECURE_COOKIES=0` leaks into the environment, and secure responses carry `Strict-Transport-Security: max-age=31536000; includeSubDomains`. Terminate TLS at the proxy and forward `X-Forwarded-Proto: https`; plain-HTTP login then fails closed.
+- **Trusted proxy and proxy contract.** `ProxyFix` trusts the rightmost `NEXUS_TRUSTED_PROXY_HOPS` entries of `X-Forwarded-For`/`X-Forwarded-Proto` (default 1) — the bundled Caddy `tls-proxy`. Its Caddyfile pins `X-Forwarded-Proto https` (a spoofed inbound header cannot downgrade the scheme) and appends the real client to `X-Forwarded-For`. Never expose the app directly with these headers trusted, or a client can choose its own rate-limit bucket and scheme.
+- **TLS-only cookies and HSTS.** Production forces `SESSION_COOKIE_SECURE` even if `NEXUS_SECURE_COOKIES=0` leaks into the environment, and secure responses carry `Strict-Transport-Security: max-age=31536000; includeSubDomains`. HSTS follows the forwarded scheme, so a plain-HTTP request through the proxy still gets it when Caddy says `https`; a direct plain-HTTP login fails closed. Session cookies keep `SameSite=Lax` (not `Strict`): `Strict` would drop the cookie on the top-level return from the OIDC provider and break login.
+- **No edge compression.** The Caddy site block has no `encode` directive. CSRF tokens render in the same responses as reflected login/flash input, and `Cache-Control: no-store` does not opt a response out of compression, so edge compression would create the BREACH precondition. Re-enable it only for a path that never carries secrets, with the acceptance recorded in `docs/threat-model.md`.
+- **Absolute URLs outside a request.** `PREFERRED_URL_SCHEME=https` in production supplies the scheme for absolute URLs Flask builds with no request to borrow one from (CLI, background work, `url_for(..., _external=True)`), but only once a host is configured (`SERVER_NAME`). The deployed configuration sets no `SERVER_NAME`, so today this has no runtime effect: Flask raises instead of silently emitting `http://`. Inside a request Flask uses `request.scheme`, which ProxyFix derives from `X-Forwarded-Proto`.
 - **Redacted structured logging.** audit events are written to the `Audit` row and as JSON lines on the `nexus.audit` logger, which owns a stderr `StreamHandler` and does not propagate to the root logger. `log_redacted()` drops keys naming emails, hosts/addresses, credentials, tokens, secrets, codes or sessions (snake_case and camelCase) and replaces email-shaped values, so metadata can be attached without leaking secrets. Audit identity fields (`event`, `user_id`, `correlation_id`) cannot be overridden through metadata.
 
 ## Egress policy (device hosts)
@@ -145,7 +227,7 @@ Dumps are compressed, checksummed and retained for `BACKUP_RETENTION_DAYS`
 rehearse a restore into a scratch database before relying on a dump; the full
 procedure, disaster recovery and volume-snapshot notes are in `docs/BACKUP.md`.
 
-The gateway is published on `127.0.0.1:8081` while NEXUS owns `127.0.0.1:8080`; the Settings default is `http://127.0.0.1:8081/guacamole/`. Change it in **Settings → RDP gateway** for any other host/port. Never expose the gateway or RDP/3389 publicly.
+The gateway is published on `127.0.0.1:8081` while NEXUS owns `127.0.0.1:8080`; the Settings default is `http://127.0.0.1:8081/guacamole/`. Change it in **Settings → RDP gateway** for any other host/port. Never expose the gateway or RDP/3389 publicly. The gateway still speaks **plain HTTP** and is not behind the NEXUS Caddy edge; put it behind its own authenticated HTTPS proxy before any remote use.
 
 ## Native RDP/VNC viewers (flag-gated)
 
@@ -243,6 +325,8 @@ Runbooks:
 - RDP and VNC use a server-side Guacamole REST launch gate and `remote_session` lifecycle by default; the native WebSocket tunnel and browser viewers are merged but stay behind `NEXUS_NATIVE_REMOTE_ENABLED` (off). Legacy localStorage gateway mappings are ignored; session recording and credential brokering are P2. SSH transport and browser terminal are also P2.
 - Legacy mockup uses localStorage for Guacamole URLs and ID mappings; these are not secrets, but production mappings must be server-managed and authorized.
 - CSP is same-origin only (`default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, `style-src 'self'`, `connect-src 'self'`); scripts and styles are external bundles under `app/static`, so inline code is refused rather than permitted by a nonce/hash. `'wasm-unsafe-eval'` is required by the IronRDP WASM build and does not enable string-to-code eval. The native RDP viewer slice is gated by `NEXUS_NATIVE_REMOTE_ENABLED` (default off) and serves its WASM stub same-origin. `frame-ancestors 'none'`, `object-src 'none'` and `base-uri 'none'` close framing and injection paths.
+- Guacamole on `127.0.0.1:8081` is plain HTTP and outside the NEXUS TLS edge. It must be behind its own authenticated HTTPS proxy before remote use; NEXUS only links to it.
+- The TLS edge has no ACME reachability probe: the `:2019` healthcheck proves only that Caddy parsed its config, so a broken `DOMAIN`/forwarder can fail certificate issuance while `docker compose ps` reports `tls-proxy` healthy. Verify with an external `curl https://$DOMAIN/`.
 - Security, integration, and deployment tests must pass before operational access.
 
 See `docs/AGENT_HANDOFF.md` for acceptance criteria and Day 2 boundaries.

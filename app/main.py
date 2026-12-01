@@ -167,10 +167,18 @@ app.config.update(
     # Production forces Secure even when the variable is unset; only an
     # explicit 0 (loopback HTTP development) disables it.
     SESSION_COOKIE_SECURE=(os.environ.get('NEXUS_SECURE_COOKIES', '1') != '0'),
+    # Supplies the scheme for absolute URLs built outside a request (CLI,
+    # background work, url_for(..., _external=True)) once a host is configured
+    # (SERVER_NAME). Production sets no SERVER_NAME, so this has no runtime
+    # effect today: out-of-request url_for raises rather than silently emitting
+    # http://. In-request URLs - including the OIDC redirect in /oidc/start -
+    # take request.scheme, which ProxyFix derives from X-Forwarded-Proto.
+    # Development keeps Flask's http default: local sign-in has no cert.
+    PREFERRED_URL_SCHEME='https' if PRODUCTION else 'http',
     PERMANENT_SESSION_LIFETIME=3600,
     SESSION_ABSOLUTE_TIMEOUT=_bounded_int_env('NEXUS_SESSION_ABSOLUTE_TIMEOUT', 43200, 1),
     WTF_CSRF_TIME_LIMIT=3600,
-    RATELIMIT_HEADERS_ENABLED=True,
+    RATELIMIT_HEADERS_ENABLED=True,  # expose X-RateLimit-* / Retry-After on 429
     # Flask-Sock bounds for GET /ws/remote/<protocol>/<device_id>: a single
     # inbound message is capped at 1 MiB (frames are far smaller), a protocol
     # ping every 25s detects dead peers and idle NAT mappings, and 64 KiB is
