@@ -15,6 +15,7 @@ The suite deliberately avoids PyYAML: it is not a runtime dependency and CI
 installs only requirements.lock and pytest, so compose.yaml is inspected as
 text like tests/test_migrations.py does.
 """
+import importlib.util
 import os
 import re
 import subprocess
@@ -206,13 +207,38 @@ def test_https_via_proxy_sets_hsts(client):
     assert "max-age=31536000" in r.headers.get("Strict-Transport-Security", "")
 
 
-def test_forwarded_proto_sets_hsts_on_plain_http_request(client):
+# ProxyFix is built at import time from the environment, so the forwarded
+# scheme contract needs a fresh interpreter with the compose hop count pinned.
+_HSTS_PROXIED = (
+    'from app.main import app\n'
+    'client = app.test_client()\n'
+    'r = client.get("/", headers={"X-Forwarded-Proto": "https"},\n'
+    '               base_url="http://localhost/")\n'
+    'print(r.headers.get("Strict-Transport-Security", ""))\n'
+)
+
+
+def test_forwarded_proto_sets_hsts_on_plain_http_request(tmp_path):
     # Caddy forwards plain HTTP to nexus:8080 with X-Forwarded-Proto=https.
-    # ProxyFix (one trusted hop) must make the request look secure so the
-    # HSTS header is emitted on the response the browser actually receives.
-    r = client.get("/", headers={"X-Forwarded-Proto": "https"},
-                   base_url="http://localhost/")
-    assert "max-age=31536000" in r.headers.get("Strict-Transport-Security", "")
+    # compose pins NEXUS_TRUSTED_PROXY_HOPS=1 (the app default is 0 after the
+    # P0 hardening merge), so ProxyFix must trust that one hop and make the
+    # request look secure: the HSTS header goes on the response the browser
+    # actually receives.
+    env = dict(os.environ)
+    env.update({
+        'DATABASE_URL': 'sqlite:///' + str(tmp_path / 'hsts.sqlite'),
+        'NEXUS_SECRET_KEY': 'test-secret-key-not-for-production',
+        'NEXUS_SECURE_COOKIES': '0',
+        'NEXUS_TRUSTED_PROXY_HOPS': '1',
+    })
+    env.pop('NEXUS_ENV', None)
+    env.pop('NEXUS_TOTP_KEK', None)
+    env.pop('RATELIMIT_STORAGE_URI', None)
+    result = subprocess.run([sys.executable, '-c', _HSTS_PROXIED],
+                            cwd=str(ROOT), env=env, capture_output=True,
+                            text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert 'max-age=31536000' in result.stdout
 
 
 # PREFERRED_URL_SCHEME only applies outside a request context: in-request
@@ -238,8 +264,12 @@ def _external_url_subprocess(tmp_path, name, production):
         env.update({
             'NEXUS_ENV': 'production',
             'NEXUS_TOTP_KEK': Fernet.generate_key().decode(),
-            # Import-time gate: production refuses memory://. Nothing dials it.
-            'RATELIMIT_STORAGE_URI': 'redis://127.0.0.1:1/0',
+            # Import-time gates: production refuses SQLite and a passwordless
+            # Redis URI, so supply well-formed URLs. Nothing dials either host.
+            'DATABASE_URL': ('postgresql://nexus:Zx9qL2mW7pR4tY8vB3nC6sD1'
+                             '@127.0.0.1:1/nexus'),
+            'RATELIMIT_STORAGE_URI': ('redis://:Zx9qL2mW7pR4tY8vB3nC6sD1'
+                                      '@127.0.0.1:1/0'),
         })
         # Production must force Secure regardless of this escape hatch.
         env.pop('NEXUS_SECURE_COOKIES', None)
@@ -253,6 +283,10 @@ def _external_url_subprocess(tmp_path, name, production):
                           text=True, timeout=60)
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec('psycopg') is None,
+    reason='production import needs the psycopg driver (CI installs requirements.lock)',
+)
 def test_production_builds_external_urls_as_https(tmp_path):
     result = _external_url_subprocess(tmp_path, 'prod', production=True)
     assert result.returncode == 0, result.stderr
