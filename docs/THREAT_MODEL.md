@@ -22,7 +22,7 @@ stack and is only referenced where trust crosses the boundary.
 
 | Actor | Trust |
 | --- | --- |
-| Anonymous internet client | untrusted; only /login, /mfa, /oidc/*, /accept-invite/*, /healthz reachable |
+| Anonymous internet client | untrusted; only /login, /mfa, /oidc/*, /accept-invite/*, /healthz reachable, except in non-production no-auth mode (§5) |
 | Authenticated operator/auditor | low privilege, server-side RBAC only |
 | Admin/owner | privileged; may manage users and devices |
 | Reverse proxy / load balancer | trusted only up to TRUSTED_PROXIES hops |
@@ -89,7 +89,23 @@ stack and is only referenced where trust crosses the boundary.
   credentials, network policy and least-privilege DB roles before exposing
   this beyond a single host.
 
-### 5. Tenant / object boundary violation
+### 5. Single-admin no-auth mode (non-production only)
+
+- Controlled by app_setting key `auth_noauth_enabled` (default off); the
+  `NEXUS_TEST_NO_AUTH=1` environment override enables it without a row. Both
+  are ignored when `NEXUS_ENV=production`, and the admin API refuses the write
+  with 403 there, so production cannot be put into no-auth mode.
+- While enabled, an anonymous request is auto-authenticated as the main
+  administrator (an active owner, else the oldest active admin) with a real
+  server-side session; /login, /mfa and /oidc/* redirect to the workspace. The
+  normal require_permission checks still apply to every route.
+- Scope: testing and demos only. Any client that can reach the app receives
+  the administrator's full permissions, so the mode must be off before the
+  app is exposed.
+- Recovery: set `app_setting.auth_noauth_enabled = '0'` (or delete the row)
+  and restart, or wait up to 5 s for the per-worker cache to expire.
+
+### 6. Tenant / object boundary violation
 
 - Roles are resolved server-side from the database; the browser cannot supply
   a role or owner_id.
@@ -100,7 +116,7 @@ stack and is only referenced where trust crosses the boundary.
 - Residual: Day 1 is single-tenant. A multi-tenant deployment needs a tenant
   key on every row plus query-level enforcement, not just route checks.
 
-### 6. WebSocket / cross-origin session abuse
+### 7. WebSocket / cross-origin session abuse
 
 - CSP is strict (script-src 'self'; style-src 'self'; no unsafe-inline),
   removing inline script injection paths.
@@ -114,7 +130,7 @@ stack and is only referenced where trust crosses the boundary.
   header against an allowlist, require the authenticated session, and reject
   cross-site handshakes at the gateway as well as in Flask.
 
-### 7. Admin privilege escalation
+### 8. Admin privilege escalation
 
 - Only owners assign owner/admin roles; only owners manage owner/admin
   accounts; the last active owner cannot be disabled or demoted.

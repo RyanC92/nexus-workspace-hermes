@@ -1,5 +1,38 @@
 # Operator Runbook — Remote Access (P3)
 
+## Single-admin no-auth mode (testing only)
+
+A DB-backed escape hatch for testing and demos. While enabled, every request is
+auto-authenticated as the main administrator (an active owner, else the oldest
+active admin) with a real server session; /login, /mfa and /oidc/* redirect to
+the workspace. Password and MFA entry are bypassed, but normal permission
+checks still apply.
+
+Enable or disable it on the Admin → Settings page (tick "Disable
+authentication", tick the confirmation box, then Save), or call the admin API
+with the page's CSRF token:
+
+```
+POST /admin/settings/no-auth   {"enabled": true}    # or false
+```
+
+- State lives in app_setting key `auth_noauth_enabled` (`1`/`0`, default
+  off; a missing row means off).
+- `NEXUS_TEST_NO_AUTH=1` forces it on without a row, except in production.
+- Production (`NEXUS_ENV=production`) always reports off and refuses writes
+  with 403; it cannot be enabled there.
+- Warning: anyone who can reach the app gets the administrator's permissions.
+  Leave it off on shared or network-exposed hosts.
+
+Recovery if the UI is unreachable: turn the row off; workers pick it up within
+5 seconds, or restart for immediate effect.
+
+```sql
+UPDATE app_setting SET value = '0' WHERE key = 'auth_noauth_enabled';
+```
+
+Deleting the row has the same effect; if it is already absent, the mode is off.
+
 ## Remote MFA requirement
 
 Remote sessions (RDP/VNC/SSH/RustDesk) require the user to have **TOTP

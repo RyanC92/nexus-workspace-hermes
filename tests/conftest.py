@@ -39,6 +39,7 @@ os.environ.setdefault('NEXUS_TOTP_KEK',
                       'dhF4s-708CUD3US2Hs8aN2VSJzDkRJQOF6Epx9GLkNc=')
 os.environ['NEXUS_SECURE_COOKIES'] = '0'
 os.environ.pop('NEXUS_ENV', None)
+os.environ.pop('NEXUS_TEST_NO_AUTH', None)
 os.environ.pop('OIDC_ISSUER', None)
 os.environ['RATELIMIT_STORAGE_URI'] = 'memory://'
 os.environ.pop('TRUSTED_PROXIES', None)

@@ -15,13 +15,15 @@ import pytest
 PASSWORD = 'correct horse battery staple'
 CAP_KEY = 'remote_max_sessions_per_user'
 CAP_URL = '/admin/settings/remote-session-cap'
+NOAUTH_KEY = 'auth_noauth_enabled'
+NOAUTH_URL = '/admin/settings/no-auth'
 PAGE_URL = '/admin/settings'
 
 
 @pytest.fixture(autouse=True)
 def clean_setting(app):
     """Isolate the one-row setting and the module cache between tests."""
-    from app.main import AppSetting, db
+    from app.main import AppSetting, db, invalidate_noauth_cache
     import app.remote_gateway as gateway
 
     def _clear():
@@ -29,6 +31,7 @@ def clean_setting(app):
             AppSetting.query.delete()
             db.session.commit()
         gateway.invalidate_session_cap_cache()
+        invalidate_noauth_cache()
 
     _clear()
     yield
@@ -303,3 +306,169 @@ def test_admin_settings_static_assets_are_served(client):
     css = client.get('/static/css/admin_settings.css')
     assert css.status_code == 200
     assert 'text/css' in css.headers['Content-Type']
+
+
+# --- single-admin no-auth mode (key 'auth_noauth_enabled') -----------------
+
+
+def test_no_auth_defaults_off(app, client):
+    from app.main import AppSetting, db
+
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+
+    response = client.get(NOAUTH_URL)
+    assert response.status_code == 200
+    assert response.get_json() == {'enabled': False}
+    with app.app_context():
+        assert db.session.get(AppSetting, NOAUTH_KEY) is None
+
+
+def test_admin_toggles_no_auth_and_it_is_audited(app, client):
+    from app.main import AppSetting, Audit, db
+
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+    with app.app_context():
+        previous = (Audit.query.order_by(Audit.id.desc()).first())
+        baseline = previous.id if previous else 0
+
+    enabled = client.post(NOAUTH_URL, json={'enabled': True})
+    assert enabled.status_code == 200
+    assert enabled.get_json() == {'enabled': True}
+    with app.app_context():
+        assert db.session.get(AppSetting, NOAUTH_KEY).value == '1'
+
+    # The toggle-off request is already in no-auth mode, so it runs as the
+    # single main administrator rather than the original session account.
+    disabled = client.post(NOAUTH_URL, json={'enabled': False})
+    assert disabled.status_code == 200
+    assert disabled.get_json() == {'enabled': False}
+    with app.app_context():
+        assert db.session.get(AppSetting, NOAUTH_KEY).value == '0'
+        rows = (Audit.query
+                .filter(Audit.event == 'auth_noauth_update', Audit.id > baseline)
+                .order_by(Audit.id).all())
+        assert [json.loads(row.meta_json) for row in rows] == [
+            {'old': False, 'new': True, 'stored': True},
+            {'old': True, 'new': False, 'stored': False}]
+        assert all(row.user_id is not None for row in rows)
+
+    assert client.get(NOAUTH_URL).get_json() == {'enabled': False}
+
+
+@pytest.mark.parametrize('value', [1, 0, 'true', 'on', None, []])
+def test_no_auth_post_rejects_non_boolean(app, client, value):
+    from app.main import AppSetting, db
+
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+
+    response = client.post(NOAUTH_URL, json={'enabled': value})
+    assert response.status_code == 400, value
+    with app.app_context():
+        assert db.session.get(AppSetting, NOAUTH_KEY) is None
+
+
+def test_no_auth_refused_in_production(app, client, monkeypatch):
+    from app.main import AppSetting, db
+
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+
+    monkeypatch.setenv('NEXUS_ENV', 'production')
+    # Production wins even when the lab override is set.
+    monkeypatch.setenv('NEXUS_TEST_NO_AUTH', '1')
+    assert client.get(NOAUTH_URL).get_json() == {'enabled': False}
+    refused = client.post(NOAUTH_URL, json={'enabled': True})
+    assert refused.status_code == 403
+    assert 'production' in refused.get_json()['error']
+    with app.app_context():
+        assert db.session.get(AppSetting, NOAUTH_KEY) is None
+
+
+def test_non_admin_cannot_change_no_auth(app, client):
+    from app.main import AppSetting, db
+
+    operator_id, email, secret = make_user(app, role='operator')
+    login(client, email, secret)
+
+    assert client.get(NOAUTH_URL).status_code == 403
+    assert client.post(NOAUTH_URL, json={'enabled': True}).status_code == 403
+    with app.app_context():
+        assert db.session.get(AppSetting, NOAUTH_KEY) is None
+
+
+def test_enabled_no_auth_auto_logs_in_main_admin_with_server_session(app, client):
+    from app.main import User, db
+
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+    assert client.post(NOAUTH_URL, json={'enabled': True}).status_code == 200
+
+    # Drop the browser cookie: the next protected request must authenticate
+    # itself as the main administrator without any login form.
+    with client.session_transaction() as sess:
+        sess.clear()
+    page = client.get(PAGE_URL)
+    assert page.status_code == 200
+
+    with client.session_transaction() as sess:
+        uid = sess.get('uid')
+        sid = sess.get('sid')
+        assert sess.get('mfa_verified') is True
+        assert uid is not None and sid
+
+    with app.app_context():
+        principal = db.session.get(User, uid)
+        assert principal is not None and principal.active
+        assert principal.role in ('owner', 'admin')
+        # A real server-side session is minted so remote handshakes work.
+        from app.sessions import lookup_session
+        record = lookup_session(sid)
+        assert record is not None and record.user_id == uid
+
+
+def test_env_override_enables_no_auth(app, client, monkeypatch):
+    from app.main import AppSetting, db, invalidate_noauth_cache
+
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+
+    monkeypatch.setenv('NEXUS_TEST_NO_AUTH', '1')
+    invalidate_noauth_cache()
+    assert client.get(NOAUTH_URL).get_json() == {'enabled': True}
+    with app.app_context():
+        # The environment override is effective but is not persisted as a row.
+        assert db.session.get(AppSetting, NOAUTH_KEY) is None
+
+
+def test_turning_no_auth_off_restores_login_required(app, client):
+    """The DB flag is read live: after OFF, no session means no auto-login."""
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+    assert client.post(NOAUTH_URL, json={'enabled': True}).status_code == 200
+    assert client.post(NOAUTH_URL, json={'enabled': False}).status_code == 200
+
+    with client.session_transaction() as sess:
+        sess.clear()
+    protected = client.get(PAGE_URL)
+    assert protected.status_code == 302
+    assert '/login' in protected.headers['Location']
+    assert client.get('/login').status_code == 200
+
+
+def test_no_auth_hides_the_login_screen(app, client):
+    admin_id, email, secret = make_user(app, role='admin')
+    login(client, email, secret)
+    assert client.post(NOAUTH_URL, json={'enabled': True}).status_code == 200
+
+    with client.session_transaction() as sess:
+        sess.clear()
+    page = client.get('/login')
+    assert page.status_code == 302
+    assert page.headers['Location'] == '/'
+    # Even a password POST never reaches the credential form.
+    posted = client.post('/login', data={'email': email, 'password': 'wrong'})
+    assert posted.status_code == 302
+    assert posted.headers['Location'] == '/'
