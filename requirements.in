@@ -18,3 +18,4 @@ psycopg[binary]==3.2.9
 gunicorn==23.0.0
 # Shared rate-limit backend (Flask-Limiter uses redis-py when RATELIMIT_STORAGE_URI=redis://...).
 redis==5.2.1
+qrcode==8.2
