@@ -216,9 +216,36 @@
     <input class="field" id="modalHost" placeholder="192.0.2.10" autocomplete="off">
     <label class="label" for="modalName">Display name (optional)</label>
     <input class="field" id="modalName" placeholder="Documentation target" autocomplete="off">
+    <div id="rdpSettingsBlock" hidden>
+      <label class="label" for="modalRdpUser">RDP username</label>
+      <input class="field" id="modalRdpUser" placeholder="operator" autocomplete="off">
+      <label class="label" for="modalRdpPass">RDP password</label>
+      <input class="field" id="modalRdpPass" type="password" placeholder="(leave blank to keep existing)" autocomplete="off">
+      <label class="label" for="modalRdpDomain">RDP domain</label>
+      <input class="field" id="modalRdpDomain" placeholder="(optional)" autocomplete="off">
+      <label class="label" for="modalRdpWidth">Desktop width</label>
+      <input class="field" id="modalRdpWidth" type="number" min="0" placeholder="0 = auto" autocomplete="off">
+      <label class="label" for="modalRdpHeight">Desktop height</label>
+      <input class="field" id="modalRdpHeight" type="number" min="0" placeholder="0 = auto" autocomplete="off">
+      <label class="label" for="modalRdpColor">Color depth</label>
+      <select class="field" id="modalRdpColor">
+        <option value="">Default</option>
+        <option value="8">8-bit</option>
+        <option value="16">16-bit</option>
+        <option value="24">24-bit</option>
+        <option value="32">32-bit</option>
+      </select>
+      <label class="label" for="modalRdpAudio">Audio redirection</label>
+      <select class="field" id="modalRdpAudio">
+        <option value="">Default</option>
+        <option value="redirect">Redirect to client</option>
+        <option value="leave">Leave on server</option>
+        <option value="disable">Disable</option>
+      </select>
+    </div>
     <div class="flex modal-actions">
       <button type="button" class="btn" id="cancelModal">Cancel</button>
-      <button type="button" class="btn primary" id="createConnection">Save and connect</button>
+      <button type="button" class="btn primary" id="createConnection">Save</button>
     </div>
     <p class="note">No credentials are requested or transmitted. Launch links are one-time server authorizations.</p>
   </div>

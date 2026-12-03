@@ -382,6 +382,13 @@ class Device(db.Model):
     # Server-managed Guacamole connection identifier. The browser never owns
     # this mapping (legacy localStorage mappings are not trusted).
     guac_connection_id = db.Column(db.String(128), nullable=True)
+    # Encrypted-at-rest RDP credentials (IronRDP provider). Password is
+    # stored with the TOTP kek; never returned to the browser.
+    rdp_username = db.Column(db.String(120), nullable=True)
+    rdp_password_enc = db.Column(db.Text, nullable=True)
+    rdp_domain = db.Column(db.String(120), nullable=True)
+    # JSON blob of RDP-specific options (desktop size, color depth, audio, ...).
+    rdp_settings = db.Column(db.Text, nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow)
     updated_at = db.Column(db.DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -1133,6 +1140,16 @@ def _favorite_ids(user_id):
     return {row.device_id for row in DeviceFavorite.query.filter_by(user_id=user_id).all()}
 
 
+def _parse_rdp_settings(raw):
+    if not raw:
+        return {}
+    try:
+        import json
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else {}
+    except Exception:
+        return {}
+
 def _device_json(device, favorite_ids=None):
     payload = {
         'id': device.id,
@@ -1145,6 +1162,10 @@ def _device_json(device, favorite_ids=None):
         'tags': [tag.tag for tag in device.tags],
         'last_seen': _as_utc(device.last_seen).isoformat() if device.last_seen else None,
         'guac_connection_id': device.guac_connection_id,
+        'has_credentials': bool(getattr(device, 'rdp_username', None)),
+        'rdp_settings': _parse_rdp_settings(getattr(device, 'rdp_settings', None)),
+        'rdp_domain': getattr(device, 'rdp_domain', None),
+        'rdp_username': getattr(device, 'rdp_username', None),
     }
     if favorite_ids is not None:
         payload['favorite'] = device.id in favorite_ids
@@ -1749,10 +1770,25 @@ def rdp_preflight(device_id):
                                            port=3389, stored=stored)
     if not ip_literal:
         return _api_error('target_not_allowed', 403)
-    try:
-        creds = load_credentials(int(device.id), device.host, ip_literal)
-    except Exception:
-        return _api_error('credential_required', 400)
+    # Prefer credentials stored on the device (encrypted at rest); fall back
+    # to the env-based store for backwards compatibility.
+    creds = None
+    if getattr(device, 'rdp_username', None):
+        try:
+            pw = ''
+            if getattr(device, 'rdp_password_enc', None):
+                pw = decrypt_secret(totp_fernet, device.rdp_password_enc)
+            from app.providers.rdp import RDPCredentials
+            creds = RDPCredentials(username=device.rdp_username, password=pw,
+                                   domain=getattr(device, 'rdp_domain', '') or '',
+                                   passwordless=False)
+        except Exception:
+            creds = None
+    if creds is None:
+        try:
+            creds = load_credentials(int(device.id), device.host, ip_literal)
+        except Exception:
+            return _api_error('credential_required', 400)
     if creds is None or not creds.username or creds.passwordless:
         return _api_error('credential_required', 400)
     try:
@@ -2037,10 +2073,26 @@ def create_device():
                 log('device_host_rejected', user.id, detail='egress')
                 return _api_error('host is not a permitted destination', 400)
             validated_addresses = json.dumps(list(answers)) if answers else None
+    # Optional RDP credentials / settings supplied at creation time.
+    _create_username = None
+    _create_password_enc = None
+    _create_domain = None
+    _create_rdp_settings = None
+    if isinstance(body.get('credentials'), dict):
+        c = body.get('credentials')
+        _create_username = (c.get('username') or '').strip() or None
+        _create_domain = (c.get('domain') or '').strip() or None
+        if isinstance(c.get('password'), str):
+            _create_password_enc = encrypt_secret(totp_fernet, c.get('password')) if c.get('password') != '' else None
+    if isinstance(body.get('rdp_settings'), dict):
+        import json as _j
+        _create_rdp_settings = _j.dumps(body.get('rdp_settings'))
     # Ownership is always derived from the authenticated session.
     device = Device(name=name, protocol=protocol, host=host, owner_id=user.id, folder_id=folder_id,
                     notes=notes, guac_connection_id=guac_connection_id,
-                    validated_addresses=validated_addresses)
+                    validated_addresses=validated_addresses,
+                    rdp_username=_create_username, rdp_password_enc=_create_password_enc,
+                    rdp_domain=_create_domain, rdp_settings=_create_rdp_settings)
     _replace_tags(device, tags)
     db.session.add(device)
     db.session.commit()
@@ -2113,6 +2165,23 @@ def update_device(device_id):
         device.host = host
     if 'guac_connection_id' in body:
         device.guac_connection_id = guac_connection_id
+    if 'rdp_settings' in body:
+        import json
+        val = body.get('rdp_settings')
+        if isinstance(val, dict):
+            device.rdp_settings = json.dumps(val)
+        elif val is None:
+            device.rdp_settings = None
+    if 'credentials' in body:
+        creds = body.get('credentials')
+        if isinstance(creds, dict):
+            if 'username' in creds:
+                device.rdp_username = (creds.get('username') or '').strip() or None
+            if 'domain' in creds:
+                device.rdp_domain = (creds.get('domain') or '').strip() or None
+            if 'password' in creds and isinstance(creds.get('password'), str):
+                pw = creds.get('password')
+                device.rdp_password_enc = encrypt_secret(totp_fernet, pw) if pw != '' else None
     db.session.commit()
     log('device_updated', user.id)
     return jsonify(_device_json(device, _favorite_ids(user.id)))

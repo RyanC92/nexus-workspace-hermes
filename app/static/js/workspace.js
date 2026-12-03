@@ -566,6 +566,7 @@ function renderDevicesPage(body) {
       '<div class="tagrow">' + (tags || '<span class="muted small">untagged</span>') + '</div>' +
       '<div class="flex card-actions">' +
         '<button type="button" class="btn primary" data-connect-device="' + device.id + '">Connect</button>' +
+        '<button type="button" class="btn" data-edit-device="' + device.id + '">Edit</button>' +
         '<button type="button" class="btn" data-favorite="' + device.id + '" aria-pressed="' + Boolean(device.favorite) + '">' +
           (device.favorite ? '★ Favorite' : '☆ Favorite') + '</button>' +
       '</div>' +
@@ -780,7 +781,7 @@ async function toggleFavorite(deviceId) {
   }
 }
 
-async function createOrLaunch(protocol, host, name) {
+async function createOrLaunch(protocol, host, name, credentials, rdp_settings) {
   const value = String(host || '').trim();
   if (!value) {
     showError('Enter a hostname, IP address or RustDesk ID.');
@@ -796,7 +797,7 @@ async function createOrLaunch(protocol, host, name) {
   try {
     created = await api('/api/devices', {
       method: 'POST',
-      body: JSON.stringify({ name: String(name || '').trim() || value, protocol, host: value }),
+      body: JSON.stringify({ name: String(name || '').trim() || value, protocol, host: value, credentials: credentials || undefined, rdp_settings: rdp_settings || undefined }),
     });
   } catch (error) {
     showError(errorMessage(error, 'The device could not be saved.'));
@@ -896,12 +897,21 @@ async function launchIronRdp(device) {
       const timer = setTimeout(() => reject(new Error('RDP viewer did not become ready.')), 15000);
       element.addEventListener('ready', (e) => { clearTimeout(timer); resolve(e.detail.irgUserInteraction); }, { once: true });
     });
+    const rs = (device && device.rdp_settings) || {};
     const builder = ui.configBuilder()
       .withDestination(data.destination)
       .withProxyAddress(data.proxy_url)
       .withAuthToken(data.token);
+    if (rs.desktop_width && rs.desktop_height) {
+      try { builder.withDesktopSize(rs.desktop_width, rs.desktop_height); } catch (e) {}
+    }
+    if (rs.color_depth) {
+      try { /* color depth not exposed by this bundle */ } catch (e) {}
+    }
     if (data.username) builder.withUsername(data.username);
     if (data.password) builder.withPassword(data.password);
+    const devDomain = (device && device.rdp_domain) || (rs.domain);
+    if (devDomain) { try { builder.withServerDomain(devDomain); } catch (e) {} }
     if (typeof ui.setEnableAutoClipboard === 'function') ui.setEnableAutoClipboard(true);
     await ui.connect(builder.build());
     STATE.launchLinks.set(data.token, data.proxy_url);
@@ -977,23 +987,45 @@ function modalFocusable() {
     .filter((element) => element.offsetParent !== null);
 }
 
-function openModal(protocol) {
+function openModal(protocol, device) {
   const backdrop = $('#modalback');
   if (!backdrop) return;
   STATE.lastFocus = document.activeElement;
+  STATE.editingDeviceId = device ? device.id : null;
   backdrop.hidden = false;
-  if (protocol && PROTOCOLS.includes(protocol)) {
-    const select = $('#modalProtocol');
-    if (select) select.value = protocol;
+  const title = $('#modalTitle');
+  if (title) title.textContent = device ? 'Edit connection' : 'New connection';
+  const saveBtn = $('#createConnection');
+  if (saveBtn) saveBtn.textContent = device ? 'Save changes' : 'Save and connect';
+  const protoSelect = $('#modalProtocol');
+  if (protoSelect) {
+    if (device && device.protocol) protoSelect.value = device.protocol;
+    else if (protocol && PROTOCOLS.includes(protocol)) protoSelect.value = protocol;
   }
   const host = $('#modalHost');
-  if (host) host.value = '';
+  if (host) host.value = device ? (device.host || '') : '';
   const name = $('#modalName');
-  if (name) name.value = '';
+  if (name) name.value = device ? (device.name || '') : '';
+  const rs = (device && device.rdp_settings) || {};
+  const u = $('#modalRdpUser'); if (u) u.value = device ? (device.rdp_username || '') : '';
+  const pw = $('#modalRdpPass'); if (pw) pw.value = '';
+  const dom = $('#modalRdpDomain'); if (dom) dom.value = device ? (device.rdp_domain || '') : '';
+  const w = $('#modalRdpWidth'); if (w) w.value = rs.desktop_width || '';
+  const h = $('#modalRdpHeight'); if (h) h.value = rs.desktop_height || '';
+  const c = $('#modalRdpColor'); if (c) c.value = rs.color_depth || '';
+  const a = $('#modalRdpAudio'); if (a) a.value = rs.audio || '';
+  toggleRdpSettingsBlock();
   window.requestAnimationFrame(() => {
     const select = $('#modalProtocol');
     if (select) select.focus();
   });
+}
+
+function toggleRdpSettingsBlock() {
+  const block = $('#rdpSettingsBlock');
+  if (!block) return;
+  const proto = $('#modalProtocol').value;
+  block.hidden = proto !== 'rdp';
 }
 
 function closeModal() {
@@ -1029,8 +1061,35 @@ async function saveAndConnect() {
     if (field) field.focus();
     return;
   }
+  let credentials = null;
+  let rdp_settings = null;
+  if (protocol === 'rdp') {
+    const u = $('#modalRdpUser'); const pw = $('#modalRdpPass'); const dom = $('#modalRdpDomain');
+    const w = $('#modalRdpWidth'); const h = $('#modalRdpHeight'); const c = $('#modalRdpColor'); const a = $('#modalRdpAudio');
+    credentials = { username: u ? u.value.trim() : '', password: pw ? pw.value : '', domain: dom ? dom.value.trim() : '' };
+    rdp_settings = {};
+    if (w && w.value) rdp_settings.desktop_width = Number(w.value);
+    if (h && h.value) rdp_settings.desktop_height = Number(h.value);
+    if (c && c.value) rdp_settings.color_depth = Number(c.value);
+    if (a && a.value) rdp_settings.audio = a.value;
+  }
+  const editingId = STATE.editingDeviceId;
   closeModal();
-  await createOrLaunch(protocol, host, name);
+  STATE.editingDeviceId = null;
+  if (editingId) {
+    const body = { name: name.trim() || undefined, protocol, host: host.trim(), credentials, rdp_settings };
+    try {
+      const updated = await api('/api/devices/' + editingId, { method: 'PUT', body: JSON.stringify(body) });
+      const idx = STATE.devices.findIndex((d) => d.id === editingId);
+      if (idx >= 0) STATE.devices[idx] = updated;
+      renderAll();
+      toast('Device updated');
+    } catch (err) {
+      showError(err.message || 'Update failed.');
+    }
+    return;
+  }
+  await createOrLaunch(protocol, host, name, credentials, rdp_settings);
 }
 
 /* --- fullscreen ------------------------------------------------------------ */
@@ -1062,6 +1121,8 @@ function setupFullscreen() {
 
 function init() {
   setupFullscreen();
+  const modalProto = $('#modalProtocol');
+  if (modalProto) modalProto.addEventListener('change', toggleRdpSettingsBlock);
   const rdpClose = $('#rdpViewerClose');
   if (rdpClose) rdpClose.addEventListener('click', () => {
     const v = $('#rdpViewer');
@@ -1102,6 +1163,11 @@ function init() {
     }
     if (target.dataset.closeSession) {
       closeSession(target.dataset.closeSession);
+      return;
+    }
+    if (target.dataset.editDevice) {
+      const dev = STATE.devices.find((d) => String(d.id) === String(target.dataset.editDevice));
+      if (dev) openModal(dev.protocol, dev);
       return;
     }
     if (target.dataset.connectDevice) {
