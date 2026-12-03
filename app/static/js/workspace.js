@@ -898,6 +898,7 @@ async function launchIronRdp(device) {
       element.addEventListener('ready', (e) => { clearTimeout(timer); resolve((e.detail && e.detail.irgUserInteraction) || null); }, { once: true });
     });
     if (!ui) throw new Error('RDP viewer did not expose user interaction.');
+    console.log('UI OK, configBuilder type:', typeof ui.configBuilder);
     const builder = ui.configBuilder()
       .withDestination(data.destination)
       .withProxyAddress(data.proxy_url)
@@ -907,7 +908,9 @@ async function launchIronRdp(device) {
     const devDomain = device && device.rdp_domain;
     if (devDomain) { try { builder.withServerDomain(devDomain); } catch (e) {} }
     if (typeof ui.setEnableAutoClipboard === 'function') ui.setEnableAutoClipboard(true);
+    console.log('calling connect');
     await ui.connect(builder.build());
+    console.log('connect done');
     STATE.launchLinks.set(data.token, data.proxy_url);
     await loadAudit(true);
     toast('Connected to ' + device.name);
