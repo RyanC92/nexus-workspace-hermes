@@ -887,7 +887,7 @@ async function launchIronRdp(device) {
   try {
     await import('/static/ironrdp/iron-remote-desktop.js');
     const rdp = await import('/static/ironrdp/iron-remote-desktop-rdp.js');
-    await rdp.init();
+    try { await rdp.init(); } catch (e) { console.warn('rdp.init failed, continuing:', e && e.message); }
     const element = document.createElement('iron-remote-desktop');
     element.setAttribute('scale', 'fit');
     element.setAttribute('flexcenter', 'true');
