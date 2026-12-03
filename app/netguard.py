@@ -41,6 +41,14 @@ MAX_HOST_LENGTH = 255
 
 def _normalized(host):
     value = (host or '').strip().lower()
+    # Accept IP, hostname or URL: strip any scheme/path/port the caller may
+    # have pasted so the validator always sees a bare host.
+    if '://' in value:
+        try:
+            from urllib.parse import urlsplit
+            value = (urlsplit(value).hostname or '').strip().lower()
+        except ValueError:
+            value = value.split('://', 1)[-1].split('/', 1)[0]
     if value.startswith('['):
         end = value.find(']')
         if end != -1:
@@ -49,6 +57,8 @@ def _normalized(host):
         name, _, port = value.partition(':')
         if port.isdigit():
             value = name
+    # Strip a trailing path if a bare host/path was supplied.
+    value = value.split('/', 1)[0]
     return value.rstrip('.')
 
 
