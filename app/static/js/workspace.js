@@ -43,6 +43,11 @@ const NAV_ITEMS = [
   { id: 'settings', icon: '⚙', label: 'Settings' },
 ];
 
+if (document.body && document.body.dataset.canAdmin === '1') {
+  NAV_ITEMS.push({ id: 'administration', icon: '⚙', label: 'Administration' });
+  PAGE_COPY.administration = 'Server-side admin settings (session cap, no-auth mode).';
+}
+
 const PAGE_COPY = {
   devices: 'Browse the device inventory visible to your role.',
   sessions: 'Inspect server-authorized remote sessions and close them.',
@@ -537,6 +542,7 @@ function renderPage() {
   else if (STATE.view === 'automations') renderAutomationsPage(body);
   else if (STATE.view === 'audit') renderAuditPage(body);
   else if (STATE.view === 'settings') renderSettingsPage(body);
+  else if (STATE.view === 'administration') renderAdministrationPage(body);
 }
 
 function renderDevicesPage(body) {
@@ -647,6 +653,14 @@ function renderAuditPage(body) {
       '<button type="button" class="btn" data-load-more-audit="1"' + (STATE.auditHasMore ? '' : ' hidden') + '>Load more</button>' +
       '<p class="note">Rows are written server-side; detail values are redacted before storage.</p></div>';
   renderEventList($('#auditList'), STATE.audit);
+}
+
+function renderAdministrationPage(body) {
+  body.innerHTML =
+    '<div class="panel"><h3>Administration</h3>' +
+      '<p class="muted small">Server-side admin settings. Changes take effect immediately.</p>' +
+      '<iframe src="/admin/settings" title="Admin settings" style="width:100%;min-height:70vh;border:0;border-radius:12px;background:#0b1220"></iframe>' +
+    '</div>';
 }
 
 function renderSettingsPage(body) {
