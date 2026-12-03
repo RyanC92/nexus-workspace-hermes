@@ -912,6 +912,7 @@ async function launchIronRdp(device) {
     await loadAudit(true);
     toast('Connected to ' + device.name);
   } catch (err) {
+    console.error('launchIronRdp error:', err && err.stack ? err.stack : err);
     viewer.hidden = true;
     throw err;
   }
