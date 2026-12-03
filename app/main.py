@@ -1464,7 +1464,7 @@ def headers(response):
     response.headers['Content-Security-Policy'] = (
         f"default-src 'self'; script-src {script_src}; style-src 'self'; "
         f"img-src 'self' data:; connect-src {connect_src}; base-uri 'none'; "
-        "object-src 'none'; frame-ancestors 'none'; form-action 'self'")
+        "object-src 'none'; frame-ancestors " + ("'self'" if request.path.startswith('/admin/settings') else "'none'") + "; form-action 'self'")
     response.headers['Cache-Control'] = 'no-store'
     if request.is_secure:
         # ProxyFix's x_proto makes this follow X-Forwarded-Proto from the
