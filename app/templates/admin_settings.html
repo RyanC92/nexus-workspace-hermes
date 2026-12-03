@@ -10,7 +10,9 @@
 </head>
 <body>
 <main class="card">
-<h1>Remote session cap</h1>
+<h1>Admin settings</h1>
+<section class="section" aria-labelledby="capHeading">
+<h2 id="capHeading">Remote session cap</h2>
 <p class="muted">Maximum number of concurrent native remote sessions one user may hold.</p>
 <form id="capForm" novalidate>
 <label class="field-label" for="capValue">Concurrent sessions per user</label>
@@ -19,6 +21,27 @@
 <p id="capStatus" class="status" role="status" aria-live="polite"></p>
 <p class="note">Current cap: <strong id="capCurrent">{{ value }}</strong>. Allowed range: {{ min_value }}&ndash;{{ max_value }}.</p>
 </form>
+</section>
+<section class="section" aria-labelledby="noauthHeading">
+<h2 id="noauthHeading">No-auth mode</h2>
+<p class="muted">Testing only. When enabled, all sign-ins are disabled and the single main administrator is signed in automatically.</p>
+<div class="callout warning" role="note">
+<strong>Warning.</strong> Accounts are kept but locked: nobody can sign in except the single main administrator. Never enable this in production; the server refuses no-auth mode there.
+</div>
+<form id="noauthForm" novalidate>
+<label class="check" for="noauthEnable">
+<input id="noauthEnable" name="enabled" type="checkbox" value="1"{% if noauth_enabled %} checked{% endif %}{% if noauth_production %} disabled{% endif %}>
+Disable authentication
+</label>
+<label class="check" for="noauthConfirm">
+<input id="noauthConfirm" name="confirm" type="checkbox" value="1"{% if noauth_production %} disabled{% endif %}>
+I understand this locks every account except the single main administrator.
+</label>
+<div class="actions"><button type="submit" class="primary" id="noauthSave"{% if noauth_production %} disabled{% endif %}>Save</button></div>
+<p id="noauthStatus" class="status" role="status" aria-live="polite">{% if noauth_production %}No-auth mode is refused in production.{% endif %}</p>
+<p class="note">Current mode: <strong id="noauthCurrent">{{ 'on' if noauth_enabled else 'off' }}</strong>.</p>
+</form>
+</section>
 </main>
 <script src="{{ url_for('static', filename='js/admin-settings.js') }}" defer></script>
 </body>

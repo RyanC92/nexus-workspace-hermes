@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -551,6 +552,7 @@ def redact_meta(meta, _depth=0):
     return safe
 
 
+logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger('nexus.audit')
 audit_logger.setLevel(logging.INFO)
 if not audit_logger.handlers:
@@ -647,6 +649,139 @@ def _session_is_current(user):
         return 0 <= elapsed <= app.config['SESSION_ABSOLUTE_TIMEOUT']
     return True
 
+
+# --- no-auth mode (admin setting, migration 0003) -------------------------
+#
+# A single-admin escape hatch for testing and demos: when enabled, logins are
+# disabled and every request is auto-authenticated as the main administrator.
+# The flag lives in app_setting (key 'auth_noauth_enabled', values '0'/'1') so
+# it survives restarts; NEXUS_TEST_NO_AUTH=1 force-enables it without a row.
+# Production always resolves to False and the setter refuses there, so a
+# mis-set environment variable cannot expose a production deployment.
+#
+# Reads use the same 5-second TTL cache as the native-remote session cap
+# (app.remote_gateway.max_sessions_per_user): every request stays off the
+# database, the admin route invalidates after its commit, and other workers
+# converge inside the window.
+NOAUTH_SETTING_KEY = 'auth_noauth_enabled'
+NOAUTH_CACHE_SECONDS = 5.0
+_noauth_cache = None
+_noauth_cache_lock = threading.Lock()
+
+
+def invalidate_noauth_cache():
+    """Drop the cached no-auth flag so the next read hits the database."""
+    global _noauth_cache
+    with _noauth_cache_lock:
+        _noauth_cache = None
+
+
+def _read_stored_noauth():
+    """Return the stored flag, or None when the row is absent/unreadable."""
+    try:
+        with db.session.no_autoflush:
+            row = db.session.get(AppSetting, NOAUTH_SETTING_KEY)
+    except Exception:
+        # Missing table/column (pre-0003 database), database down or no app
+        # context: roll back so the caller's session stays usable and fail
+        # closed (mode off). Only the key name is logged.
+        db.session.rollback()
+        logger.warning('no-auth setting %s unreadable; treating as off',
+                       NOAUTH_SETTING_KEY)
+        return None
+    if row is None:
+        return None
+    return str(row.value).strip() == '1'
+
+
+def noauth_mode_enabled():
+    """Effective no-auth flag: production always off, else env override or DB.
+
+    Read live on every call (with the short cache) so turning the setting off
+    takes effect at runtime; there is no import-time latch.
+    """
+    global _noauth_cache
+    if os.environ.get('NEXUS_ENV') == 'production':
+        return False
+    if os.environ.get('NEXUS_TEST_NO_AUTH') == '1':
+        return True
+
+    now = time.monotonic()
+    with _noauth_cache_lock:
+        cached = _noauth_cache
+        if cached is not None and cached[1] > now:
+            return cached[0]
+
+    try:
+        stored = _read_stored_noauth()
+    except Exception:
+        # Backstop: any read failure must never authenticate anyone.
+        logger.warning('no-auth setting %s unreadable; treating as off',
+                       NOAUTH_SETTING_KEY)
+        stored = None
+    enabled = bool(stored)
+    with _noauth_cache_lock:
+        _noauth_cache = (enabled, time.monotonic() + NOAUTH_CACHE_SECONDS)
+    return enabled
+
+
+def lab_noauth_enabled():
+    """Backward-compatible name for the no-auth resolver.
+
+    The lab branch used this helper; the implementation now lives in
+    noauth_mode_enabled() and this alias keeps any older caller working.
+    """
+    return noauth_mode_enabled()
+
+
+def _noauth_principal():
+    """The single main administrator used by no-auth mode.
+
+    Prefer an active owner (the full '*' permission set), then the oldest
+    active admin. Unlike the lab branch's ensure_labowner(), this does not
+    create an account: if no administrator exists the mode falls through to
+    the normal login flow rather than inventing credentials.
+    """
+    owner = (User.query.filter_by(role='owner', active=True)
+             .order_by(User.id).first())
+    if owner is not None:
+        return owner
+    return (User.query.filter_by(role='admin', active=True)
+            .order_by(User.id).first())
+
+
+def _establish_noauth_session(user):
+    """Mint a real server session for the no-auth administrator.
+
+    Mirrors _complete_login(): the browser gets uid/mfa_verified/sv and an
+    opaque 'sid'. The server-side row matters: validate_remote_connect() reads
+    it at handshake time, so no-auth auto-login still authorises remote
+    sessions through the normal path.
+    """
+    correlation = session.get('corr') or secrets.token_hex(12)
+    session.clear()
+    session['sid'] = create_server_session(user.id)
+    session['uid'] = user.id
+    session['mfa_verified'] = True
+    session['sv'] = user.session_version or 0
+    session['corr'] = correlation
+    session['login_at'] = int(time.time())
+    session.permanent = True
+    log('noauth_auto_login', user.id, correlation)
+
+
+def _ensure_noauth_session():
+    """Return the no-auth administrator, minting its session when needed."""
+    user = _noauth_principal()
+    if user is None:
+        return None
+    current = current_user()
+    if current is not None and current.id == user.id and _session_is_current(current):
+        return current
+    _establish_noauth_session(user)
+    return user
+
+
 def _unauthenticated_response():
     if request.path.startswith('/api/'):
         return jsonify({'error': 'authentication required'}), 401
@@ -657,6 +792,18 @@ def require_permission(permission):
     def decorator(view):
         @wraps(view)
         def inner(*args, **kwargs):
+            if noauth_mode_enabled():
+                # Single-admin mode: mint (or reuse) the main administrator's
+                # session before the normal checks, then still enforce the
+                # permission itself. A deployment with no administrator falls
+                # through to the ordinary login flow.
+                noauth_user = _ensure_noauth_session()
+                if noauth_user is not None:
+                    if not has_permission(noauth_user, permission):
+                        if request.path.startswith('/api/'):
+                            return jsonify({'error': 'forbidden'}), 403
+                        abort(403)
+                    return view(*args, **kwargs)
             user = current_user()
             if not user or not user.active or not _session_is_current(user):
                 if user and session.get('uid'):
@@ -674,6 +821,13 @@ def require_permission(permission):
 def require_auth(view):
     @wraps(view)
     def inner(*args, **kwargs):
+        if noauth_mode_enabled():
+            # No-auth mode intentionally bypasses the password/MFA checks but
+            # not the server session: _ensure_noauth_session() still writes a
+            # real 'sid' row, so remote handshakes authorise normally.
+            noauth_user = _ensure_noauth_session()
+            if noauth_user is not None:
+                return view(*args, **kwargs)
         user = current_user()
         if not user or not user.active or not session.get('mfa_verified'):
             return redirect(url_for('login'))
@@ -1363,6 +1517,11 @@ def readyz():
 @app.route('/login', methods=['GET', 'POST'])
 @limiter.limit('8 per minute')
 def login():
+    if noauth_mode_enabled():
+        # No login screen while the single-admin escape hatch is on; any
+        # visit to /login lands straight in the workspace as the principal.
+        if _ensure_noauth_session() is not None:
+            return redirect(url_for('workspace'))
     if request.method == 'POST':
         _current_correlation()
         email = request.form.get('email', '').strip().lower()
@@ -1391,6 +1550,9 @@ def login():
 @app.route('/mfa', methods=['GET', 'POST'])
 @limiter.limit('10 per minute')
 def mfa():
+    if noauth_mode_enabled():
+        if _ensure_noauth_session() is not None:
+            return redirect(url_for('workspace'))
     user = db.session.get(User, session.get('pending_uid')) if session.get('pending_uid') else None
     if not user or not user.active:
         return redirect(url_for('login'))
@@ -1459,6 +1621,10 @@ def mfa():
 @app.get('/oidc/start')
 @limiter.limit('10 per minute')
 def oidc_start():
+    if noauth_mode_enabled():
+        # No-auth mode disables every external sign-in path too.
+        if _ensure_noauth_session() is not None:
+            return redirect(url_for('workspace'))
     if not issuer:
         abort(404)
     return oauth.external.authorize_redirect(url_for('oidc_callback', _external=True))
@@ -1467,6 +1633,9 @@ def oidc_start():
 @app.get('/oidc/callback')
 @limiter.limit('10 per minute')
 def oidc_callback():
+    if noauth_mode_enabled():
+        if _ensure_noauth_session() is not None:
+            return redirect(url_for('workspace'))
     if not issuer:
         abort(404)
     token = oauth.external.authorize_access_token()
@@ -2702,6 +2871,8 @@ def admin_settings():
         min_value=MIN_SESSION_CAP,
         max_value=MAX_SESSION_CAP,
         signed_in_email=current_user().email,
+        noauth_enabled=noauth_mode_enabled(),
+        noauth_production=os.environ.get('NEXUS_ENV') == 'production',
     )
 
 
@@ -2762,6 +2933,54 @@ def admin_set_remote_session_cap():
         meta={'old': old_value, 'new': value})
     return jsonify({'status': 'ok', 'key': SESSION_CAP_SETTING_KEY,
                     'value': value, 'old': old_value})
+
+
+@app.get('/admin/settings/no-auth')
+@require_permission('admin:users')
+def admin_get_no_auth():
+    """Effective no-auth mode flag (never true in production)."""
+    return jsonify({'enabled': bool(noauth_mode_enabled())})
+
+
+@app.post('/admin/settings/no-auth')
+@require_permission('admin:users')
+def admin_set_no_auth():
+    """Enable/disable single-admin no-auth mode (testing only).
+
+    JSON admin API consumed by the HTML page at GET /admin/settings. The
+    flag lives in app_setting under 'auth_noauth_enabled' and is read only
+    through noauth_mode_enabled(); production refuses the write outright so
+    the setting can never turn a production deployment into no-auth.
+    """
+    if os.environ.get('NEXUS_ENV') == 'production':
+        return _api_error('no-auth mode is not available in production', 403)
+    actor = current_user()
+    raw = _json_body().get('enabled')
+    if not isinstance(raw, bool):
+        return _api_error('enabled must be a boolean')
+
+    # Force a fresh read so the audited old value is the effective mode, not
+    # a stale cache entry (this also repopulates the cache with the old value).
+    invalidate_noauth_cache()
+    old_value = noauth_mode_enabled()
+
+    row = db.session.get(AppSetting, NOAUTH_SETTING_KEY)
+    value = '1' if raw else '0'
+    if row is None:
+        db.session.add(AppSetting(key=NOAUTH_SETTING_KEY,
+                                  value=value,
+                                  updated_at=_utcnow(),
+                                  updated_by=actor.id))
+    else:
+        row.value = value
+        row.updated_at = _utcnow()
+        row.updated_by = actor.id
+    db.session.commit()
+    # This worker honours the new mode on the next request; other workers
+    # converge when their short cache expires.
+    invalidate_noauth_cache()
+    log('auth_noauth_update', actor.id, meta={'old': old_value, 'new': raw})
+    return jsonify({'enabled': raw})
 
 
 @app.get('/admin/audit')

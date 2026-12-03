@@ -14,3 +14,13 @@ button[disabled]{opacity:.6;cursor:progress}
 .status.ok{color:#6ee4a4}
 .status.error{color:#ff9b9b}
 .note{color:#aab8cd;font-size:12px;margin:6px 0 0}
+
+/* Second setting: single-admin no-auth mode. */
+.section{margin-top:26px;padding-top:22px;border-top:1px solid #2b3a50}
+.section:first-of-type{margin-top:0;padding-top:0;border-top:0}
+h2{font-size:18px;margin:0 0 8px}
+.callout{border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.45;margin:14px 0}
+.callout.warning{background:#2a1a12;border:1px solid #7a4a1f;color:#ffd9a8}
+.check{display:flex;gap:10px;align-items:flex-start;margin:12px 0;font-size:13px;color:#cbd6e6;cursor:pointer}
+.check input{width:18px;height:18px;margin:2px 0 0;flex:none;accent-color:#35e4ed}
+.check input:focus-visible{outline:2px solid #35e4ed;outline-offset:2px}
