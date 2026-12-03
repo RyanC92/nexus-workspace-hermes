@@ -895,22 +895,16 @@ async function launchIronRdp(device) {
     screen.appendChild(element);
     const ui = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('RDP viewer did not become ready.')), 15000);
-      element.addEventListener('ready', (e) => { clearTimeout(timer); resolve(e.detail.irgUserInteraction); }, { once: true });
+      element.addEventListener('ready', (e) => { clearTimeout(timer); resolve((e.detail && e.detail.irgUserInteraction) || null); }, { once: true });
     });
-    const rs = (device && device.rdp_settings) || {};
+    if (!ui) throw new Error('RDP viewer did not expose user interaction.');
     const builder = ui.configBuilder()
       .withDestination(data.destination)
       .withProxyAddress(data.proxy_url)
       .withAuthToken(data.token);
-    if (rs.desktop_width && rs.desktop_height) {
-      try { builder.withDesktopSize(rs.desktop_width, rs.desktop_height); } catch (e) {}
-    }
-    if (rs.color_depth) {
-      try { /* color depth not exposed by this bundle */ } catch (e) {}
-    }
     if (data.username) builder.withUsername(data.username);
     if (data.password) builder.withPassword(data.password);
-    const devDomain = (device && device.rdp_domain) || (rs.domain);
+    const devDomain = device && device.rdp_domain;
     if (devDomain) { try { builder.withServerDomain(devDomain); } catch (e) {} }
     if (typeof ui.setEnableAutoClipboard === 'function') ui.setEnableAutoClipboard(true);
     await ui.connect(builder.build());
