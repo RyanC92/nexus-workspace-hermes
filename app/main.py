@@ -1820,6 +1820,7 @@ def workspace():
         # Only global admins may open /admin/settings; the route re-checks with
         # require_permission('admin:users'), so the link is a convenience only.
         can_admin_users=has_permission(user, 'admin:users'),
+        rdp_provider=(app.config.get('NEXUS_RDP_PROVIDER') or 'guacamole').strip().lower(),
         native_remote_enabled=native_remote_enabled(),
         native_remote_protocol=protocol,
         native_remote_device_id=device_id or '',

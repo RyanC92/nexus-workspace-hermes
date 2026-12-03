@@ -7,7 +7,7 @@
   <title>NEXUS | Remote Workspace</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/workspace.css') }}">
 </head>
-<body data-user="{{ signed_in_email|e }}">
+<body data-user="{{ signed_in_email|e }}" data-can-admin="{{ '1' if can_admin_users else '0' }}" data-rdp-provider="{{ rdp_provider|e }}">
 <a class="skip-link" href="#mainContent">Skip to workspace content</a>
 <div class="app">
   <aside class="sidebar">
@@ -191,6 +191,13 @@
   </main>
 </div>
 
+<div class="rdpviewer" id="rdpViewer" hidden>
+  <div class="rdpviewer-bar">
+    <span id="rdpViewerTitle">RDP session</span>
+    <button type="button" class="btn icon" id="rdpViewerClose" aria-label="Close RDP viewer">✕</button>
+  </div>
+  <div class="rdpviewer-screen" id="rdpViewerScreen"></div>
+</div>
 <div class="modalback" id="modalback" hidden>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalDesc">
     <div class="flex">
@@ -219,5 +226,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="{{ url_for('static', filename='js/workspace.js') }}" defer></script>
+{% if can_admin_users %}<script src="{{ url_for('static', filename='js/admin-settings.js') }}" defer></script>{% endif %}
 </body>
 </html>

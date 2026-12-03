@@ -819,6 +819,7 @@ async function launchDevice(deviceId) {
   if (result) result.hidden = true;
   try {
     if (device.protocol === 'ssh') await launchSsh(device);
+    else if (device.protocol === 'rdp' && document.body.dataset.rdpProvider === 'ironrdp') await launchIronRdp(device);
     else if (device.protocol === 'rdp' || device.protocol === 'vnc') await launchGuac(device);
     else if (device.protocol === 'rustdesk') await launchRustdesk(device);
     else showError('Unsupported protocol: ' + device.protocol);
@@ -861,6 +862,46 @@ async function launchGuac(device) {
     note: 'The link is a one-time server authorization. Gateway credentials never reach the browser.',
   });
   toast('Authorized ' + protocolLabel(device.protocol) + ' session');
+}
+
+async function launchIronRdp(device) {
+  const data = await api('/api/devices/' + device.id + '/rdp-preflight', { method: 'POST', body: '{}' });
+  // data: { kind, token, proxy_url, destination, username, password }
+  const viewer = $('#rdpViewer');
+  const screen = $('#rdpViewerScreen');
+  const title = $('#rdpViewerTitle');
+  if (!viewer || !screen) throw new Error('RDP viewer container missing.');
+  title.textContent = 'RDP — ' + device.name;
+  screen.innerHTML = '';
+  viewer.hidden = false;
+  try {
+    await import('/static/ironrdp/iron-remote-desktop.js');
+    const rdp = await import('/static/ironrdp/iron-remote-desktop-rdp.js');
+    await rdp.init();
+    const element = document.createElement('iron-remote-desktop');
+    element.setAttribute('scale', 'fit');
+    element.setAttribute('flexcenter', 'true');
+    element.module = rdp.Backend;
+    screen.appendChild(element);
+    const ui = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('RDP viewer did not become ready.')), 15000);
+      element.addEventListener('ready', (e) => { clearTimeout(timer); resolve(e.detail.irgUserInteraction); }, { once: true });
+    });
+    const builder = ui.configBuilder()
+      .withDestination(data.destination)
+      .withProxyAddress(data.proxy_url)
+      .withAuthToken(data.token);
+    if (data.username) builder.withUsername(data.username);
+    if (data.password) builder.withPassword(data.password);
+    if (typeof ui.setEnableAutoClipboard === 'function') ui.setEnableAutoClipboard(true);
+    await ui.connect(builder.build());
+    STATE.launchLinks.set(data.token, data.proxy_url);
+    await loadAudit(true);
+    toast('Connected to ' + device.name);
+  } catch (err) {
+    viewer.hidden = true;
+    throw err;
+  }
 }
 
 async function launchRustdesk(device) {
@@ -1012,6 +1053,13 @@ function setupFullscreen() {
 
 function init() {
   setupFullscreen();
+  const rdpClose = $('#rdpViewerClose');
+  if (rdpClose) rdpClose.addEventListener('click', () => {
+    const v = $('#rdpViewer');
+    const sc = $('#rdpViewerScreen');
+    if (sc) sc.innerHTML = '';
+    if (v) v.hidden = true;
+  });
 
   document.addEventListener('click', (event) => {
     const target = event.target.closest('button, a');
