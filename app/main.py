@@ -1530,6 +1530,18 @@ def login():
         # visit to /login lands straight in the workspace as the principal.
         if _ensure_noauth_session() is not None:
             return redirect(url_for('workspace'))
+    uri = pyotp.TOTP(seed).provisioning_uri(name=user.email, issuer_name='NEXUS') if not user.totp_enabled else None
+    qr_data_uri = None
+    if uri:
+        try:
+            import base64, io
+            import qrcode
+            img = qrcode.make(uri)
+            buf = io.BytesIO()
+            img.save(buf, format='PNG')
+            qr_data_uri = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+        except Exception:
+            qr_data_uri = None
     if request.method == 'POST':
         _current_correlation()
         email = request.form.get('email', '').strip().lower()
@@ -1620,19 +1632,8 @@ def mfa():
             # rendering the form so a mistyped recovery code can be retried.
             return render_template('auth.html', title='Authenticator verification',
                                    action='mfa',
-                                   correlation_id=correlation_id), 401
-    uri = pyotp.TOTP(seed).provisioning_uri(name=user.email, issuer_name='NEXUS') if not user.totp_enabled else None
-    qr_data_uri = None
-    if uri:
-        try:
-            import base64, io
-            import qrcode
-            img = qrcode.make(uri)
-            buf = io.BytesIO()
-            img.save(buf, format='PNG')
-            qr_data_uri = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
-        except Exception:
-            qr_data_uri = None
+                                   provisioning_uri=uri, secret=seed if uri else None,
+                                   qr_data_uri=qr_data_uri), 401
     return render_template('auth.html', title='Authenticator verification', action='mfa',
                            provisioning_uri=uri, secret=seed if uri else None,
                            qr_data_uri=qr_data_uri)
@@ -2884,7 +2885,9 @@ def admin_settings():
     submits changes back to the same JSON route. Style and script live in
     app/static so the CSP can stay at 'self'.
     """
-    from app.remote_gateway import max_sessions_per_user
+    from app.remote_gateway import max_sessions_per_user, invalidate_session_cap_cache
+    invalidate_session_cap_cache()
+    invalidate_noauth_cache()
     return render_template(
         'admin_settings.html',
         value=max_sessions_per_user(),
