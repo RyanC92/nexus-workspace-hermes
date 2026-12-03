@@ -45,7 +45,6 @@ const NAV_ITEMS = [
 
 if (document.body && document.body.dataset.canAdmin === '1') {
   NAV_ITEMS.push({ id: 'administration', icon: '⚙', label: 'Administration' });
-  PAGE_COPY.administration = 'Server-side admin settings (session cap, no-auth mode).';
 }
 
 const PAGE_COPY = {
@@ -57,6 +56,7 @@ const PAGE_COPY = {
   automations: 'Automations are not implemented in this Day 1 prototype.',
   audit: 'Audit events written by the NEXUS server, newest first.',
   settings: 'Account, transport policy and gateway status.',
+  administration: 'Server-side admin settings (session cap, no-auth mode).',
 };
 
 const EVENT_LABELS = {
