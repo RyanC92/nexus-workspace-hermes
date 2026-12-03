@@ -865,7 +865,16 @@ async function launchGuac(device) {
 }
 
 async function launchIronRdp(device) {
-  const data = await api('/api/devices/' + device.id + '/rdp-preflight', { method: 'POST', body: '{}' });
+  let data;
+  try {
+    data = await api('/api/devices/' + device.id + '/rdp-preflight', { method: 'POST', body: '{}' });
+  } catch (err) {
+    const msg = (err && err.message) || '';
+    if (msg.includes('credential_required')) {
+      throw new Error('No RDP credentials are configured for this device on the server. Set NEXUS_RDP_CREDENTIALS for device ' + device.id + '.');
+    }
+    throw err;
+  }
   // data: { kind, token, proxy_url, destination, username, password }
   const viewer = $('#rdpViewer');
   const screen = $('#rdpViewerScreen');
