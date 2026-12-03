@@ -887,7 +887,7 @@ async function launchIronRdp(device) {
   try {
     await import('/static/ironrdp/iron-remote-desktop.js');
     const rdp = await import('/static/ironrdp/iron-remote-desktop-rdp.js');
-    try { await rdp.init(); } catch (e) { console.warn('rdp.init failed, continuing:', e && e.message); }
+    try { await rdp.init(); } catch (e) { /* wasm bg module optional for stub builds */ }
     const element = document.createElement('iron-remote-desktop');
     element.setAttribute('scale', 'fit');
     element.setAttribute('flexcenter', 'true');
@@ -898,7 +898,6 @@ async function launchIronRdp(device) {
       element.addEventListener('ready', (e) => { clearTimeout(timer); resolve((e.detail && e.detail.irgUserInteraction) || null); }, { once: true });
     });
     if (!ui) throw new Error('RDP viewer did not expose user interaction.');
-    console.log('UI OK, configBuilder type:', typeof ui.configBuilder);
     const builder = ui.configBuilder()
       .withDestination(data.destination)
       .withProxyAddress(data.proxy_url)
@@ -908,19 +907,16 @@ async function launchIronRdp(device) {
     const devDomain = device && device.rdp_domain;
     if (devDomain) { try { builder.withServerDomain(devDomain); } catch (e) {} }
     if (typeof ui.setEnableAutoClipboard === 'function') ui.setEnableAutoClipboard(true);
-    console.log('calling connect');
     await ui.connect(builder.build());
-    console.log('connect done');
     STATE.launchLinks.set(data.token, data.proxy_url);
     await loadAudit(true);
     toast('Connected to ' + device.name);
   } catch (err) {
-    console.error('launchIronRdp error toString:', String(err));
-    console.error('launchIronRdp error keys:', Object.keys(err||{}).join(','));
-    console.error('launchIronRdp error message:', err && err.message);
-    console.error('launchIronRdp error stack:', err && err.stack);
+    console.error('launchIronRdp error:', err);
     viewer.hidden = true;
-    throw err;
+    const sc = $('#rdpViewerScreen');
+    if (sc) sc.innerHTML = '';
+    throw new Error('RDP connection failed. Verify the Devolutions Gateway is running and can reach the target host.');
   }
 }
 
