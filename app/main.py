@@ -1530,18 +1530,6 @@ def login():
         # visit to /login lands straight in the workspace as the principal.
         if _ensure_noauth_session() is not None:
             return redirect(url_for('workspace'))
-    uri = pyotp.TOTP(seed).provisioning_uri(name=user.email, issuer_name='NEXUS') if not user.totp_enabled else None
-    qr_data_uri = None
-    if uri:
-        try:
-            import base64, io
-            import qrcode
-            img = qrcode.make(uri)
-            buf = io.BytesIO()
-            img.save(buf, format='PNG')
-            qr_data_uri = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
-        except Exception:
-            qr_data_uri = None
     if request.method == 'POST':
         _current_correlation()
         email = request.form.get('email', '').strip().lower()
@@ -1607,6 +1595,18 @@ def mfa():
         return render_template('auth.html', title='Authenticator recovery required',
                                action='admin_recovery',
                                correlation_id=correlation_id), 409
+    uri = pyotp.TOTP(seed).provisioning_uri(name=user.email, issuer_name='NEXUS') if not user.totp_enabled else None
+    qr_data_uri = None
+    if uri:
+        try:
+            import base64, io
+            import qrcode
+            img = qrcode.make(uri)
+            buf = io.BytesIO()
+            img.save(buf, format='PNG')
+            qr_data_uri = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+        except Exception:
+            qr_data_uri = None
     if request.method == 'POST':
         code = request.form.get('code', '').replace(' ', '')
         recovery_code = request.form.get('recovery_code', '')
