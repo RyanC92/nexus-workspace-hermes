@@ -2979,8 +2979,12 @@ def admin_set_no_auth():
     # This worker honours the new mode on the next request; other workers
     # converge when their short cache expires.
     invalidate_noauth_cache()
-    log('auth_noauth_update', actor.id, meta={'old': old_value, 'new': raw})
-    return jsonify({'enabled': raw})
+    # Audit the effective mode before and after (the env override can hold it
+    # on while the stored row changes) plus the stored value that was written.
+    new_value = noauth_mode_enabled()
+    log('auth_noauth_update', actor.id,
+        meta={'old': old_value, 'new': new_value, 'stored': raw})
+    return jsonify({'enabled': new_value})
 
 
 @app.get('/admin/audit')

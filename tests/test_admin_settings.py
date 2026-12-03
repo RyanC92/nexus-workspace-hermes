@@ -350,7 +350,8 @@ def test_admin_toggles_no_auth_and_it_is_audited(app, client):
                 .filter(Audit.event == 'auth_noauth_update', Audit.id > baseline)
                 .order_by(Audit.id).all())
         assert [json.loads(row.meta_json) for row in rows] == [
-            {'old': False, 'new': True}, {'old': True, 'new': False}]
+            {'old': False, 'new': True, 'stored': True},
+            {'old': True, 'new': False, 'stored': False}]
         assert all(row.user_id is not None for row in rows)
 
     assert client.get(NOAUTH_URL).get_json() == {'enabled': False}
