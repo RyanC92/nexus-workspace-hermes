@@ -659,8 +659,61 @@ function renderAdministrationPage(body) {
   body.innerHTML =
     '<div class="panel"><h3>Administration</h3>' +
       '<p class="muted small">Server-side admin settings. Changes take effect immediately.</p>' +
-      '<iframe src="/admin/settings" title="Admin settings" style="width:100%;min-height:70vh;border:0;border-radius:12px;background:#0b1220"></iframe>' +
-    '</div>';
+      '<section class="section"><h4>Remote session cap</h4>' +
+        '<label class="field-label" for="capValue">Concurrent sessions per user</label>' +
+        '<input id="capValue" type="number" min="1" max="10" step="1" value="10">' +
+        '<div class="actions"><button type="button" class="btn primary" id="capSave">Save</button></div>' +
+        '<p id="capStatus" class="status" role="status"></p></section>' +
+      '<section class="section"><h4>No-auth mode (testing only)</h4>' +
+        '<p class="muted small">When enabled, all sign-ins are disabled and the single main administrator is signed in automatically.</p>' +
+        '<label class="slider-label" for="noauthEnable">Disable authentication ' +
+          '<span class="slider"><input id="noauthEnable" type="checkbox"><span class="slider-track"></span></span></label>' +
+        '<label class="check" for="noauthConfirm"><input id="noauthConfirm" type="checkbox" value="1"> I understand this locks every account except the single main administrator.</label>' +
+        '<div class="actions"><button type="button" class="btn primary" id="noauthSave">Save</button></div>' +
+        '<p id="noauthStatus" class="status" role="status"></p>' +
+        '<p class="note">Current mode: <strong id="noauthCurrent">off</strong>.</p></section>';
+  wireAdminSettings();
+}
+
+function wireAdminSettings() {
+  const meta = document.querySelector('meta[name="csrf-token"]');
+  const csrfToken = meta ? meta.content : '';
+  const capInput = document.getElementById('capValue');
+  const capSave = document.getElementById('capSave');
+  const capStatus = document.getElementById('capStatus');
+  const capCurrent = null;
+  if (capInput && capSave) {
+    fetch('/admin/settings/remote-session-cap', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then((r) => r.json()).then((b) => { if (typeof b.value === 'number') { capInput.value = b.value; const c = document.getElementById('capCurrent'); if (c) c.textContent = b.value; } }).catch(() => {});
+    capSave.addEventListener('click', () => {
+      const v = Number(capInput.value);
+      if (!Number.isInteger(v) || v < 1 || v > 10) { if (capStatus) capStatus.textContent = 'Enter 1-10.'; return; }
+      capSave.disabled = true;
+      fetch('/admin/settings/remote-session-cap', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRFToken': csrfToken }, body: JSON.stringify({ value: v }) })
+        .then((r) => r.json().then((b) => ({ ok: r.ok, body: b })))
+        .then((r) => { if (r.ok) { capInput.value = r.body.value; const c = document.getElementById('capCurrent'); if (c) c.textContent = r.body.value; if (capStatus) capStatus.textContent = 'Saved.'; } else { if (capStatus) capStatus.textContent = (r.body && r.body.error) || 'Save failed.'; } })
+        .catch(() => { if (capStatus) capStatus.textContent = 'Network error.'; })
+        .then(() => { capSave.disabled = false; });
+    });
+  }
+  const noauthEnable = document.getElementById('noauthEnable');
+  const noauthConfirm = document.getElementById('noauthConfirm');
+  const noauthSave = document.getElementById('noauthSave');
+  const noauthStatus = document.getElementById('noauthStatus');
+  const noauthCurrent = document.getElementById('noauthCurrent');
+  if (noauthEnable && noauthSave) {
+    fetch('/admin/settings/no-auth', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then((r) => r.json()).then((b) => { if (typeof b.enabled === 'boolean') { noauthEnable.checked = b.enabled; if (noauthCurrent) noauthCurrent.textContent = b.enabled ? 'on' : 'off'; } }).catch(() => {});
+    noauthSave.addEventListener('click', () => {
+      if (!noauthConfirm || !noauthConfirm.checked) { if (noauthStatus) noauthStatus.textContent = 'Tick the confirmation box first.'; return; }
+      noauthSave.disabled = true;
+      fetch('/admin/settings/no-auth', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRFToken': csrfToken }, body: JSON.stringify({ enabled: !!noauthEnable.checked }) })
+        .then((r) => r.json().then((b) => ({ ok: r.ok, body: b })))
+        .then((r) => { if (r.ok) { noauthEnable.checked = r.body.enabled; if (noauthCurrent) noauthCurrent.textContent = r.body.enabled ? 'on' : 'off'; if (noauthStatus) noauthStatus.textContent = 'Saved. No-auth mode is now ' + (r.body.enabled ? 'on' : 'off') + '.'; if (noauthConfirm) noauthConfirm.checked = false; } else { if (noauthStatus) noauthStatus.textContent = (r.body && r.body.error) || 'Save failed.'; } })
+        .catch(() => { if (noauthStatus) noauthStatus.textContent = 'Network error.'; })
+        .then(() => { noauthSave.disabled = false; });
+    });
+  }
 }
 
 function renderSettingsPage(body) {
