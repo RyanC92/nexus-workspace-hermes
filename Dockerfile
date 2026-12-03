@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Build metadata is supplied by CI (or docker build --build-arg). Defaults keep
 # a plain local build working without pretending to know the revision.
