@@ -1753,7 +1753,7 @@ def rdp_preflight(device_id):
         creds = load_credentials(int(device.id), device.host, ip_literal)
     except Exception:
         return _api_error('credential_required', 400)
-    if not creds.username or creds.passwordless:
+    if creds is None or not creds.username or creds.passwordless:
         return _api_error('credential_required', 400)
     try:
         token = sign_association(app, ip_literal, 3389)
