@@ -82,7 +82,7 @@ from app.totp_envelope import (
     wrap_dek,
 )
 
-from app.netguard import validate_device_host
+from app.netguard import validate_device_host, _normalized as _normalized_host
 from app.remote_gateway import (
     DEFAULT_MAX_SESSIONS_PER_USER,
     MAX_SESSION_CAP,
@@ -2009,6 +2009,8 @@ def create_device():
         if not folder or not can_manage_folder(user, folder):
             return _api_error('folder not found or not owned by you', 403)
     host = (body.get('host') or '').strip() or None
+    if host:
+        host = _normalized_host(host)
     validated_addresses = None
     if host:
         if protocol == 'rustdesk':
@@ -2087,6 +2089,8 @@ def update_device(device_id):
     host = None
     if 'host' in body:
         host = (body.get('host') or '').strip() or None
+        if host:
+            host = _normalized_host(host)
         if host:
             target_protocol = protocol if protocol is not None else device.protocol
             allowed, reason = _validate_device_target(target_protocol, host)
